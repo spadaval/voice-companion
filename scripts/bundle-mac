@@ -14,11 +14,13 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 cargo test --locked
 cargo build --locked
+package=$(cargo pkgid --locked)
+version=${package##*[@#]}
 root="${CARGO_TARGET_DIR:-target}"
 app="$root/Voice Companion.app"
 mkdir -p "$app/Contents/MacOS"
 install -m755 "$root/debug/voice-companion" "$app/Contents/MacOS/voice-companion"
-cat >"$app/Contents/Info.plist" <<'PLIST'
+cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -27,8 +29,8 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.voice.companion</string>
   <key>CFBundleExecutable</key><string>voice-companion</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Voice Companion sends your speech to OpenAI during voice calls you start.</string>

@@ -98,7 +98,19 @@ The executable is under `target/debug/`. Linux uses X11. Native Wayland position
 
 ### Build on a Mac
 
-Install stable Rust and the Apple Command Line Tools. Run `./scripts/bundle-mac` on Apple silicon. It runs the unit tests, builds the native executable, adds the microphone usage description, signs the local development bundle and verifies its signature. The app and `voice-companion-macos-arm64.zip` are in `target/` unless you set `CARGO_TARGET_DIR`. GPUI compiles Metal shaders at runtime. No CLI or account credentials are included in the archive. Windows and Intel Mac builds are untested.
+Install stable Rust and the Apple Command Line Tools. Run `./scripts/bundle-mac` on Apple silicon. It runs the unit tests, builds the native executable, adds the microphone usage description, signs the local development bundle and verifies its signature. The app and `voice-companion-macos-arm64.zip` are in `target/` unless you set `CARGO_TARGET_DIR`. GPUI compiles Metal shaders at runtime. No CLI or account credentials are included in the archive. Intel Mac builds are untested.
+
+### Build on Windows
+
+Use stable Rust with the Visual Studio C++ build tools and Windows SDK. Run the following in PowerShell from the repository root. The Cargo target settings match the static MSVC runtime used by WebRTC.
+
+```powershell
+$env:CARGO_BUILD_TARGET = "x86_64-pc-windows-msvc"
+cargo test --locked
+cargo build --locked
+```
+
+The executable is under `target/x86_64-pc-windows-msvc/debug/`.
 
 ## Live regression test
 
@@ -118,11 +130,13 @@ The fixture creates a disposable headless Chromium profile with two local build 
 
 Sign in to GitHub, open **Actions → Native builds**, choose a tag run, then download the artifact for your platform. The Mac ZIP is ad hoc signed. Linux and experimental Windows builds are unsigned. These are development builds. Windows requires a native Codex executable on PATH or in `COMPANION_CODEX`.
 
-Maintainers can build a reviewed commit by choosing an unused version and pushing that tag explicitly. For example, for version 0.1.0 run
+Maintainers can build a reviewed commit by pushing its version tag. Commit the unused version in `Cargo.toml` and `Cargo.lock` first. Then run these commands in Bash.
 
 ```sh
-git tag -a v0.1.0 -m 'Voice Companion 0.1.0'
-git push origin refs/tags/v0.1.0
+package=$(cargo pkgid --locked)
+version=${package##*[@#]}
+git tag -a "v$version" -m "Voice Companion $version" &&
+  git push origin "refs/tags/v$version"
 ```
 
 Only pushes of tags matching `v*` trigger the workflow. It uploads run artifacts and never creates a tag or a GitHub Release.

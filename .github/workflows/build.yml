@@ -54,6 +54,10 @@ jobs:
           if-no-files-found: error
 
   windows:
+    # Select the target explicitly so host tools and proc macros keep
+    # their default runtime when the app links the static CRT.
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     timeout-minutes: 60
     runs-on: windows-2025
     steps:
@@ -66,5 +70,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: voice-companion-windows-x86_64
-          path: target/debug/voice-companion.exe
+          path: target/x86_64-pc-windows-msvc/debug/voice-companion.exe
           if-no-files-found: error

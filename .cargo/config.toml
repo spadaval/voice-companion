@@ -1,0 +1,4 @@
+# WebRTC's prebuilt Windows library uses /MT. The Rust executable and
+# the C++ bindings built by cc must link the same MSVC runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
