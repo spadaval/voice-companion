@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Opt-in test. Uses ChatGPT allowance for two sessions, with synthetic audio only.
+set -euo pipefail
+binary=$(realpath "${1:-target/debug/voice-companion}")
+test -x "$binary"
+tmp=$(mktemp -d)
+export PULSE_SERVER="unix:$tmp/native" PULSE_RUNTIME_PATH="$tmp" PULSE_STATE_PATH="$tmp"
+export PULSE_COOKIE="$tmp/cookie" PULSE_SOURCE=synthetic PULSE_SINK=speaker
+cleanup() {
+    pactl exit >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+cat > "$tmp/audio.pa" <<'PA'
+.fail
+load-module module-native-protocol-unix
+load-module module-null-sink sink_name=tts rate=48000 channels=1
+load-module module-null-sink sink_name=speaker rate=48000 channels=1
+load-module module-remap-source master=tts.monitor source_name=synthetic
+set-default-source synthetic
+set-default-sink speaker
+PA
+args=()
+if [[ -n "${PULSE_MODULE_DIR:-}" ]]; then args+=("--dl-search-path=$PULSE_MODULE_DIR"); fi
+DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$tmp" pulseaudio -nF "$tmp/audio.pa" --exit-idle-time=-1 --daemonize "${args[@]}"
+espeak-ng -v en-us -s 155 -w "$tmp/in.wav" 'Say blue mountain and count slowly from one to twenty.'
+# Fail closed if the audio library falls back to a physical device.
+export ALSA_CONFIG_PATH=/dev/null
+export COMPANION_MIC='default: Remapped Monitor of Null Output'
+export COMPANION_SPEAKER='default: Null Output'
+unset WAYLAND_DISPLAY
+xvfb-run -a -s '-screen 0 1024x640x24' python3 "$(dirname "$0")/controls.py" "$binary" "$tmp/in.wav"

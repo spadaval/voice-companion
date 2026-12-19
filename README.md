@@ -1,0 +1,51 @@
+# Voice Companion
+
+Start a voice conversation from a floating GPUI pill. The microphone stays off until you start a call. The app uses the Codex CLI on the same computer and sends speech to OpenAI. It has no browser, file, or T3 Code tools.
+
+## Try the Linux prototype
+
+Use an X11 desktop with PulseAudio or PipeWire's PulseAudio service and a working Vulkan driver. Sign in to the Codex CLI with ChatGPT. The tested version was 0.178.0. The companion rejects API-key accounts. Open a terminal in the directory containing the executable and run it.
+
+```sh
+codex login status
+./voice-companion
+```
+
+If Codex isn't on PATH, set `COMPANION_CODEX` to the absolute path of the CLI executable. If the CLI is signed out, run `codex login` and choose ChatGPT.
+
+By default the app opens WebRTC device zero for each direction. That matched the system defaults on PulseAudio here. On machines with multiple devices, set `COMPANION_MIC` and `COMPANION_SPEAKER` to exact WebRTC device names to pin them. A missing or ambiguous name fails setup. Verify the selected mic before using the companion around private conversations.
+
+Choose **Start voice** and ask it to count to twenty. Drag the left side to move the pill where the window manager supports it. Hover over each circular control to see its action.
+
+- **Microphone** toggles capture. **Speaker** toggles playback. Both settings carry over until you quit.
+- **Interrupt · new chat** immediately drops the old connection and starts a fresh conversation. Wait for Listening before speaking again. Normal spoken interruptions depend on Live and may leave the old request active.
+- **End call** releases both devices. **×** cancels setup while connecting and quits while idle.
+- Muting either device keeps the session open. End the call to stop using it. Custom-client billing and the resolved model are unverified.
+
+The colored bars reflect activity inferred from transcript events. They are not a volume meter. The companion stores no audio or transcripts. Codex still loads the local CLI configuration, which may start configured services. Codex and OpenAI have their own data handling. The companion requests GPT-Live 1.2 via the experimental Codex v3 interface. It closes its own short-lived read-only app-server after signaling, before applying the WebRTC answer. This prevents that helper from starting its own turns. A CLI change could break this behavior. The app does not stop existing Codex or T3 sessions.
+
+## Build from source
+
+Use stable Rust (tested with 1.100.1). GPUI and WebRTC require a native toolchain. The WebRTC build fetches a prebuilt library. Use a build machine for a cold build.
+
+On Ubuntu install Clang 21 or newer, pkg-config, GLib, fontconfig, X11, XCB, xkbcommon, EGL, Vulkan and zstd development packages. On the build VM we used the following commands.
+
+```sh
+export CC=clang-21 CXX=clang++-21
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The executable is under `target/debug/`. Linux uses X11. Native Wayland positioning, real microphone echo, audio device changes, reconnects and long calls have not been verified.
+
+The macOS bundle script adds the microphone usage description and signs the local development bundle. With Xcode, Rust and Codex installed on a Mac, run the following from the checkout. macOS may prompt for microphone access again after a rebuild. This path and Windows builds are untested.
+
+```sh
+./scripts/bundle-mac
+command -v codex && open --env "PATH=$PATH" --env "COMPANION_CODEX=$(command -v codex)" "target/Voice Companion.app"
+```
+
+## Live regression test
+
+`./tests/live-linux /absolute/path/to/voice-companion` uses the signed-in account for two short calls. It needs Xvfb, xauth, xdotool, Python 3, espeak-ng, PulseAudio and its utilities. It creates a private display and a private audio server with synthetic input and a separate output monitor. It checks idle, actual capture and playback stream changes, incoming audio energy, replacement of both streams on interrupt, hangup and exit. It does not evaluate speech accuracy or physical devices.

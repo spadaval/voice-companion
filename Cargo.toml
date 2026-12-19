@@ -1,0 +1,18 @@
+[package]
+name = "voice-companion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["x11", "runtime_shaders"] }
+libwebrtc = "=0.5.1"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "io-util", "process", "sync", "macros"] }
+
+[profile.dev]
+debug = 0
