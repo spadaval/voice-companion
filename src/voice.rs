@@ -19,6 +19,8 @@ pub enum Phase {
     Listening,
     Hearing,
     Speaking,
+    Interrupted,
+    LocalStopOnly,
     Failed,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub enum Action {
     Start,
     End,
     Interrupt,
+    Resume,
+    Reset,
     Mic,
     Speaker,
 }
@@ -61,17 +65,41 @@ impl State {
     pub fn connected(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Listening | Phase::Hearing | Phase::Speaking
+            Phase::Listening
+                | Phase::Hearing
+                | Phase::Speaking
+                | Phase::Interrupted
+                | Phase::LocalStopOnly
         )
     }
     pub fn active(&self) -> bool {
         self.connected() || self.phase == Phase::Connecting
     }
+    fn interrupted(&self) -> bool {
+        matches!(self.phase, Phase::Interrupted | Phase::LocalStopOnly)
+    }
+    // Suppression is transient. Never overwrite a user's speaker preference.
+    fn effective_controls(&self) -> Controls {
+        Controls {
+            speaker: self.controls.speaker && !self.interrupted(),
+            ..self.controls
+        }
+    }
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Start | Action::Interrupt => {
+            Action::Start | Action::Reset => {
                 self.phase = Phase::Connecting;
                 self.error = None;
+            }
+            Action::Interrupt => {
+                if self.connected() {
+                    self.phase = Phase::Interrupted;
+                }
+            }
+            Action::Resume => {
+                if self.phase == Phase::LocalStopOnly {
+                    self.phase = Phase::Listening;
+                }
             }
             Action::End => {
                 self.phase = Phase::Ready;
@@ -321,16 +349,100 @@ impl Call {
 
 // No worker or tools in the voice prototype. Resolve handoffs explicitly so
 // Live doesn't wait for the detached Codex process or claim an action ran.
-fn handoff(v: &Value, seen: &mut HashSet<String>) -> Option<Value> {
+fn handoff(v: &Value, seen: &mut HashSet<String>, interrupted: bool) -> Option<Value> {
     let id = v["item"]["id"].as_str()?;
     if !seen.insert(id.to_owned()) {
         return None;
     }
+    let message = if interrupted {
+        "The user interrupted this request. No external action was performed. Stay silent and wait for the next request."
+    } else {
+        "Voice only. No external action was performed. Answer directly from your own knowledge if possible. Otherwise say that tools are not connected yet."
+    };
     Some(
         json!({"type":"delegation.context.append","delegation_item_id":id,
-        "channel":"speakable","content":[{"type":"input_text","text":
-        "Voice only. No external action was performed. Answer directly from your own knowledge if possible. Otherwise say that tools are not connected yet."}]}),
+        "channel":"speakable","content":[{"type":"input_text","text":message}]}),
     )
+}
+
+// Codex v3 accepts a speakable context item, not Realtime's response.cancel.
+// This steers the model. Only the local playout gate guarantees silence.
+#[derive(Default)]
+struct Interrupt {
+    sequence: u64,
+    end_ms: Option<u64>,
+}
+
+impl Interrupt {
+    fn request(&mut self) -> Value {
+        self.sequence += 1;
+        self.end_ms = None;
+        json!({
+            "type": "session.context.append",
+            "event_id": format!("interrupt-{}",self.sequence),
+            "channel": "speakable",
+            "content": [{
+                "type": "input_text",
+                "text": "Stop speaking immediately. Abandon the current response and do not resume it. Say nothing at all, not even an acknowledgment. Wait silently for the next user request. Then answer that request normally."
+            }]
+        })
+    }
+
+    fn handle_error(&self, state: &mut State, event: &Value) -> bool {
+        let Some(id) = event["error"]["event_id"].as_str() else {
+            return false;
+        };
+        let Some(number) = id
+            .strip_prefix("interrupt-")
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        if number == 0 || number > self.sequence {
+            return false;
+        }
+        if number == self.sequence && state.interrupted() {
+            state.phase = Phase::LocalStopOnly;
+        }
+        true
+    }
+
+    // The ordered channel gives us an untagged acknowledgment. Only one
+    // session.context.append can be outstanding. Receipt does not mean the
+    // old audio has drained, so keep playout off until new speech.
+    fn acknowledged(&mut self, state: &mut State, event: &Value) {
+        if state.phase == Phase::Interrupted && self.end_ms.is_none() {
+            self.end_ms = event["end_ms"].as_u64();
+            if self.end_ms.is_none() {
+                state.phase = Phase::LocalStopOnly;
+            }
+        }
+    }
+
+    fn transcript(&self, state: &mut State, event: &Value) {
+        if event["type"] == "input_transcript.added" {
+            if state.interrupted() {
+                // Compare server audio times. A pre-click transcript may be
+                // delivered late, and punctuation can arrive by itself.
+                let Some((cutoff, start)) = self.end_ms.zip(event["start_ms"].as_u64()) else {
+                    return;
+                };
+                if state.phase == Phase::LocalStopOnly
+                    || start < cutoff
+                    || !event["item"]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.chars().any(char::is_alphanumeric))
+                {
+                    return;
+                }
+            }
+            if state.controls.mic {
+                state.phase = Phase::Hearing;
+            }
+        } else if !state.interrupted() {
+            state.phase = Phase::Speaking;
+        }
+    }
 }
 
 async fn call(
@@ -350,7 +462,7 @@ async fn call(
                     state.apply(a);
                     states.send(*state).await?;
                 }
-                Some(Action::Start | Action::Interrupt) => continue,
+                Some(Action::Start | Action::Interrupt | Action::Resume | Action::Reset) => continue,
             },
             result = &mut connecting => break result.context("Setup timed out")??,
         }
@@ -360,32 +472,55 @@ async fn call(
     states.send(*state).await?;
     let mut seen = HashSet::new();
     let mut quiet = Instant::now();
+    let mut interrupt = Interrupt::default();
     loop {
         let previous = *state;
         tokio::select! {
             biased;
-            a=actions.recv()=>match a.ok(){
-                Some(a @ (Action::Mic|Action::Speaker))=>{state.apply(a);call.controls(state.controls)?;},
-                Some(Action::Start)=>continue,
-                other=>return Ok(other)
+            action = actions.recv() => match action.ok() {
+                Some(a @ (Action::Mic | Action::Speaker | Action::Resume)) => state.apply(a),
+                Some(Action::Interrupt) if state.interrupted() => continue,
+                Some(Action::Interrupt) => {
+                    state.apply(Action::Interrupt);
+                    // Stop the speaker before queuing anything for the server.
+                    call.controls(state.effective_controls())?;
+                    let request = interrupt.request();
+                    if call.channel.send(&serde_json::to_vec(&request)?, false).is_err() {
+                        state.phase = Phase::LocalStopOnly;
+                    }
+                    states.send(*state).await?;
+                    continue;
+                }
+                Some(Action::Start) => continue,
+                other => return Ok(other),
             },
-            e=call.events.recv()=>match e?{
-                Event::Closed=>bail!("Voice disconnected"),
-                Event::Open=>(),
-                Event::Live(v)=>match v["type"].as_str().unwrap_or_default(){
-                    "error"=>bail!("Live error"),
-                    "session.closed"=>bail!("Live session closed"),
-                    "delegation.created"=>if let Some(message)=handoff(&v,&mut seen){
-                        call.channel.send(&serde_json::to_vec(&message)?,false).context("Voice disconnected")?;
-                    },
-                    "input_transcript.added"|"output_transcript.added"=>{
-                        state.phase=if v["type"]=="input_transcript.added"{Phase::Hearing}else{Phase::Speaking};
-                        quiet=Instant::now()+Duration::from_millis(1100);
-                    },
-                    _=>()
+            event = call.events.recv() => match event? {
+                Event::Closed => bail!("Voice disconnected"),
+                Event::Open => (),
+                Event::Live(v) => match v["type"].as_str().unwrap_or_default() {
+                    "error" if interrupt.handle_error(state, &v) => (),
+                    "error" => bail!("Live error"),
+                    "session.context.appended" => interrupt.acknowledged(state, &v),
+                    "session.closed" => bail!("Live session closed"),
+                    "delegation.created" => {
+                        if let Some(message) = handoff(&v, &mut seen, state.interrupted()) {
+                            call.channel.send(&serde_json::to_vec(&message)?, false)
+                                .context("Voice disconnected")?;
+                        }
+                    }
+                    "input_transcript.added" | "output_transcript.added" => {
+                        interrupt.transcript(state, &v);
+                        quiet = Instant::now() + Duration::from_millis(1100);
+                    }
+                    _ => (),
                 }
             },
-            _=time::sleep_until(quiet), if matches!(state.phase,Phase::Speaking|Phase::Hearing)=>state.phase=Phase::Listening
+            _ = time::sleep_until(quiet), if matches!(state.phase, Phase::Speaking | Phase::Hearing) => {
+                state.phase = Phase::Listening;
+            }
+        }
+        if previous.effective_controls() != state.effective_controls() {
+            call.controls(state.effective_controls())?;
         }
         if previous != *state {
             states.send(*state).await?;
@@ -400,7 +535,13 @@ mod tests {
     async fn queued_actions_cannot_start_a_second_call() {
         let (tx, rx) = async_channel::unbounded();
         let (states, updates) = async_channel::unbounded();
-        for action in [Action::Start, Action::Interrupt, Action::Mic, Action::End] {
+        for action in [
+            Action::Start,
+            Action::Reset,
+            Action::Interrupt,
+            Action::Mic,
+            Action::End,
+        ] {
             tx.try_send(action).unwrap();
         }
         let mut state = State {
@@ -414,11 +555,87 @@ mod tests {
         assert!(!updates.try_recv().unwrap().controls.mic);
         assert!(updates.is_empty());
     }
+    fn speech(start_ms: u64, text: &str) -> Value {
+        json!({"type":"input_transcript.added","start_ms":start_ms, "item":{"text":text}})
+    }
+
+    #[test]
+    fn only_new_speech_releases_the_gate() {
+        let mut state = State {
+            phase: Phase::Speaking,
+            ..State::default()
+        };
+        let mut stop = Interrupt::default();
+        state.apply(Action::Interrupt);
+        let req = stop.request();
+        assert_eq!(req["type"], "session.context.append");
+        assert_eq!(req["channel"], "speakable");
+        assert!(state.connected());
+        assert!(state.effective_controls().mic);
+        assert!(state.controls.speaker);
+        stop.transcript(&mut state, &speech(11000, "old"));
+        assert!(!state.effective_controls().speaker);
+        stop.acknowledged(&mut state, &json!({"end_ms":11200}));
+        stop.transcript(&mut state, &speech(11000, "delayed"));
+        stop.transcript(&mut state, &speech(11200, "."));
+        stop.transcript(&mut state, &json!({"type":"output_transcript.added"}));
+        assert!(!state.effective_controls().speaker);
+        stop.transcript(&mut state, &speech(11400, "What"));
+        assert!(state.effective_controls().speaker);
+        assert_eq!(state.phase, Phase::Hearing);
+    }
+
+    #[test]
+    fn muted_speaker_stays_muted_and_reset_is_separate() {
+        let mut state = State {
+            phase: Phase::Speaking,
+            ..State::default()
+        };
+        let mut stop = Interrupt::default();
+        state.apply(Action::Speaker);
+        state.apply(Action::Interrupt);
+        stop.request();
+        state.apply(Action::Mic);
+        stop.acknowledged(&mut state, &json!({"end_ms":100}));
+        stop.transcript(&mut state, &speech(200, "muted"));
+        assert!(state.interrupted());
+        state.apply(Action::Mic);
+        stop.transcript(&mut state, &speech(400, "unmuted"));
+        assert!(!state.interrupted());
+        assert!(!state.effective_controls().speaker);
+        state.apply(Action::Reset);
+        assert_eq!(state.phase, Phase::Connecting);
+    }
+
+    #[test]
+    fn rejected_stop_leaves_call_and_local_gate_intact() {
+        let mut state = State {
+            phase: Phase::Interrupted,
+            ..State::default()
+        };
+        let mut stop = Interrupt::default();
+        let event = |id: Value| json!({"type":"error","error":{"event_id":id}});
+        let first = stop.request();
+        let second = stop.request();
+        assert!(stop.handle_error(&mut state, &event(first["event_id"].clone())));
+        assert_eq!(state.phase, Phase::Interrupted);
+        assert!(stop.handle_error(&mut state, &event(second["event_id"].clone())));
+        assert_eq!(state.phase, Phase::LocalStopOnly);
+        assert!(!state.effective_controls().speaker);
+        assert!(state.connected());
+        assert!(!stop.handle_error(&mut state, &event(json!("unrelated"))));
+        state.apply(Action::Resume);
+        assert!(state.effective_controls().speaker);
+        assert_eq!(state.phase, Phase::Listening);
+    }
+
     #[test]
     fn controls_survive_interrupt_and_hangup() {
-        let mut state = State::default();
+        let mut state = State {
+            phase: Phase::Listening,
+            ..State::default()
+        };
         for a in [
-            Action::Start,
             Action::Mic,
             Action::Speaker,
             Action::Interrupt,
@@ -441,10 +658,19 @@ mod tests {
         let mut seen = HashSet::new();
         let event = json!({"item":{"id":"task1"}});
         assert_eq!(
-            handoff(&event, &mut seen).unwrap()["delegation_item_id"],
+            handoff(&event, &mut seen, false).unwrap()["delegation_item_id"],
             "task1"
         );
-        assert!(handoff(&event, &mut seen).is_none());
-        assert!(handoff(&json!({}), &mut seen).is_none());
+        assert!(handoff(&event, &mut seen, true).is_none());
+        let pending = json!({"item":{"id":"task2"}});
+        let reply = handoff(&pending, &mut seen, true).unwrap();
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stay silent")
+        );
+        assert!(handoff(&pending, &mut seen, false).is_none());
+        assert!(handoff(&json!({}), &mut seen, false).is_none());
     }
 }

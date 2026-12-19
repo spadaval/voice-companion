@@ -18,7 +18,9 @@ By default the app opens WebRTC device zero for each direction. That matched the
 Choose **Start voice** and ask it to count to twenty. Drag the left side to move the pill where the window manager supports it. Hover over each circular control to see its action.
 
 - **Microphone** toggles capture. **Speaker** toggles playback. Both settings carry over until you quit.
-- **Interrupt · new chat** immediately drops the old connection and starts a fresh conversation. Wait for Listening before speaking again. Normal spoken interruptions depend on Live and may leave the old request active.
+- **Interrupt** (pause bars) silences playback locally and asks Live to abandon the reply. You can speak again in the same conversation. Playback follows your speaker setting when Live transcribes speech that starts after it acknowledges the stop. If muted, unmute the mic first.
+- A stop request is best effort. **Local stop only** means the request failed or the acknowledgment lacked timing data. Press **Resume audio** (play triangle) to restore your speaker setting in that call. Live may still generate audio while the speaker is silent.
+- **Reset · new chat** (circular arrow) drops the connection and starts a fresh conversation. Wait for Listening before speaking.
 - **End call** releases both devices. **×** cancels setup while connecting and quits while idle.
 - Muting either device keeps the session open. End the call to stop using it. Custom-client billing and the resolved model are unverified.
 
@@ -48,4 +50,4 @@ command -v codex && open --env "PATH=$PATH" --env "COMPANION_CODEX=$(command -v 
 
 ## Live regression test
 
-`./tests/live-linux /absolute/path/to/voice-companion` uses the signed-in account for two short calls. It needs Xvfb, xauth, xdotool, Python 3, espeak-ng, PulseAudio and its utilities. It creates a private display and a private audio server with synthetic input and a separate output monitor. It checks idle, actual capture and playback stream changes, incoming audio energy, replacement of both streams on interrupt, hangup and exit. It does not evaluate speech accuracy or physical devices.
+`./tests/live-linux /absolute/path/to/voice-companion` uses the signed-in account for two short calls. It needs Xvfb, xauth, xdotool, Python 3, espeak-ng, PulseAudio and its utilities. It creates a private display and a private audio server with synthetic input and a separate output monitor. It checks idle, actual capture and playback stream changes, incoming audio energy, speaker suppression during Interrupt, audible follow-up with the same microphone stream, replacement of both streams on Reset, hangup and exit. It does not evaluate speech accuracy or physical devices.

@@ -23,10 +23,11 @@ PA
 args=()
 if [[ -n "${PULSE_MODULE_DIR:-}" ]]; then args+=("--dl-search-path=$PULSE_MODULE_DIR"); fi
 DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$tmp" pulseaudio -nF "$tmp/audio.pa" --exit-idle-time=-1 --daemonize "${args[@]}"
-espeak-ng -v en-us -s 155 -w "$tmp/in.wav" 'Say blue mountain and count slowly from one to twenty.'
+espeak-ng -v en-us -s 155 -w "$tmp/in.wav" 'Remember the secret word is pineapple. Now count out loud slowly from one to forty, one number per second.'
+espeak-ng -v en-us -s 155 -w "$tmp/ask.wav" 'What was my secret word? Just say the word.'
 # Fail closed if the audio library falls back to a physical device.
 export ALSA_CONFIG_PATH=/dev/null
 export COMPANION_MIC='default: Remapped Monitor of Null Output'
 export COMPANION_SPEAKER='default: Null Output'
 unset WAYLAND_DISPLAY
-xvfb-run -a -s '-screen 0 1024x640x24' python3 "$(dirname "$0")/controls.py" "$binary" "$tmp/in.wav"
+xvfb-run -a -s '-screen 0 1024x640x24' python3 "$(dirname "$0")/controls.py" "$binary" "$tmp/in.wav" "$tmp/ask.wav"

@@ -26,6 +26,8 @@ const MIC: &str = "M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0 M12 
 const MUTED: &str = "M3 3l18 18 M9 5a3 3 0 0 1 6 1v4 M9 10v2a3 3 0 0 0 4 3 M5 11a7 7 0 0 0 11 6 M19 11l-.4 2 M12 18v3";
 const VOLUME: &str = "M3 9h4l5-4v14l-5-4H3z M16 9q3 3 0 6 M19 6q6 6 0 12";
 const SILENT: &str = "M3 9h4l5-4v14l-5-4H3z M16 10l5 5 M21 10l-5 5";
+const PLAY: &str = "M6 4L19 12L6 20Z";
+const INTERRUPT: &str = "M8 5v14 M9 5v14 M15 5v14 M16 5v14";
 const RESET: &str = "M4 5v5h5 M4.5 10a8 8 0 1 1 .8 6";
 const STOP: &str = "M6 6H18V18H6Z M8 8H16V16H8Z M10 10H14V14H10Z M12 11v2";
 const X: &str = "M6 6l12 12 M18 6L6 18";
@@ -99,6 +101,16 @@ impl Render for Pill {
                 "Voice unavailable",
                 state.error.unwrap_or("Try again"),
                 CORAL,
+            ),
+            Phase::LocalStopOnly => (
+                "Local stop only",
+                if mic { "Play to resume" } else { "Mic muted" },
+                CORAL,
+            ),
+            Phase::Interrupted => (
+                "Interrupted",
+                if mic { "Listening" } else { "Mic muted" },
+                MINT,
             ),
             Phase::Speaking if speaker => (
                 "Speaking",
@@ -199,13 +211,12 @@ impl Render for Pill {
                     Some(Action::Speaker),
                     if speaker { 0xf4f6fb } else { CORAL },
                 ))
-                .child(self.button(
-                    cx,
-                    "Interrupt · new chat",
-                    RESET,
-                    Some(Action::Interrupt),
-                    MINT,
-                ))
+                .child(if state.phase == Phase::LocalStopOnly {
+                    self.button(cx, "Resume audio", PLAY, Some(Action::Resume), MINT)
+                } else {
+                    self.button(cx, "Interrupt", INTERRUPT, Some(Action::Interrupt), MINT)
+                })
+                .child(self.button(cx, "Reset · new chat", RESET, Some(Action::Reset), 0xf4f6fb))
                 .child(self.button(cx, "End call", STOP, Some(Action::End), CORAL))
         } else if state.active() {
             buttons.child(self.button(cx, "Cancel call", X, Some(Action::End), CORAL))
@@ -275,7 +286,7 @@ fn main() {
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let mut bounds = Bounds::centered(None, size(px(368.), px(58.)), cx);
+        let mut bounds = Bounds::centered(None, size(px(410.), px(58.)), cx);
         if let Some(screen) = cx.active_display().or_else(|| cx.primary_display()) {
             let area = screen.visible_bounds();
             bounds.origin = point(
