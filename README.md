@@ -1,6 +1,21 @@
-# Voice Companion
+# LoRA voice client
 
-Start a voice conversation from a floating GPUI pill. The microphone stays off until you start a call. The app uses the Codex CLI on the same computer and sends speech to OpenAI. It has its own conversation. Optionally connect a Chromium profile and T3 Code to inspect a page, send work to a thread and hear the result.
+LoRA is the Life on Rails Assistant. Start a voice conversation from the
+floating pill. Your microphone stays off until you start a call. During a
+call OpenAI processes your speech and responses through the Codex CLI on
+this computer. A new call starts with no transcript, previous selection
+or personal notes. Optional connections let you inspect Chromium tabs,
+send approved work to T3 Code and leave a follow-up in the same assistant
+inbox you use elsewhere.
+
+**Upgrading Voice Companion.** Keep your existing executable location,
+`COMPANION_*` settings, Codex login and `companion_t3` registration.
+The pill now says LoRA. The executable name, application ID, macOS bundle
+name and signing process are unchanged. There is no profile migration.
+After replacing a development build, check the microphone permission again
+before relying on it. If the microphone, speaker or sign-in is unavailable
+the app reports the problem. Close the new build and reopen the old one
+to roll back.
 
 ## Try the Apple silicon prototype
 
@@ -72,6 +87,35 @@ export COMPANION_T3=1
 Choose read-only access to search and check status. Sending work also requires permission to start or steer threads. Registration is part of your Codex configuration and may make this server available to other Codex sessions. Remove it with `codex mcp remove companion_t3` when no longer needed.
 
 Try “Find the failed build tab”, “No, the other one”, then “Ask the CI thread to investigate that failure.” Check the destination and message in the expanded pill. **Deny** dismisses it. **Allow once** sends just that request. A new T3 thread starts in supervised mode. An existing thread keeps its own permissions. A send can steer current work or queue a turn. The companion follows the returned run and reports completion or a request for input. You can also ask it to monitor an existing active thread.
+
+### Leave a follow-up for LoRA
+
+With the T3 connection enabled, set `COMPANION_T3_INBOX` to the ID of
+your existing private assistant thread. In a Life on Rails setup use the
+same destination as `LOR_CHANNEL_THREAD`. Supply just the ID. Do not
+copy the server's env file. Leave the variable unset to omit these
+tools. Changing it requires restarting the client.
+
+1. Ask LoRA to find the T3 thread about the radio. Correct the selection
+   if needed. Selecting a thread can be done without reading its messages.
+2. Say “Leave a follow-up in my assistant inbox to repeat the test at
+   five degrees.” Check the source, destination and exact text in the
+   pill. Deny a wrong request. A correction needs a new approval.
+3. **Allow once** queues the displayed message and its source thread ID
+   in the configured inbox. A busy thread gets a queued turn. An accepted
+   handoff lives in T3 and survives hangup. Closing the client before
+   acceptance is uncertain. Check T3 before asking again.
+4. In a new call, select the source again and ask for the follow-up's
+   status. The client checks up to 50 recent inbox messages and 50 runs
+   locally. It returns only the matching run ID and status to the worker.
+   Multiple matches, a missing message or a missing run require checking
+   the original inbox. A completed run alone cannot establish that an
+   external action succeeded.
+
+The voice client never resends an uncertain handoff. Asking again and
+approving again creates another request. The client keeps no local
+outbox, reminder database or call history. The source reference is plain
+text and cannot grant access or authorize another action.
 
 ### Privacy and call lifetime
 

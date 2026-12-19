@@ -93,11 +93,11 @@ impl Render for Pill {
         let speaker = state.controls.speaker;
         let (title, subtitle, accent) = match state.phase {
             Phase::Ready => (
-                "Voice",
+                "LoRA",
                 if speaker {
-                    "Microphone off"
+                    "Mic off · Audio to OpenAI"
                 } else {
-                    "Speaker muted"
+                    "Muted · Audio to OpenAI"
                 },
                 MINT,
             ),
@@ -143,7 +143,12 @@ impl Render for Pill {
         } else {
             subtitle
         };
-        let caption = format!("Voice Companion · {title} · {subtitle}");
+        let status = if state.phase == Phase::Ready {
+            "Ready"
+        } else {
+            title
+        };
+        let caption = format!("LoRA · {status} · {subtitle}");
         if window.window_title() != caption {
             window.set_window_title(&caption);
         }

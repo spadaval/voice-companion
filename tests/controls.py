@@ -40,7 +40,7 @@ def wait_for(mic_on, speaker_on, *, previous=None):
 def visible(title):
     # Streams can open before the pill has replaced the Cancel button.
     check_output(["xdotool", "search", "--sync", "--onlyvisible", "--name",
-                  "^Voice Companion .* " + title], timeout=28)
+                  "^LoRA .* " + title], timeout=28)
 
 
 def click(x):
@@ -112,7 +112,7 @@ with Popen(["pactl", "subscribe"], stdout=PIPE) as changes, Popen([sys.argv[1]])
                                "dev.voice.companion"], text=True, timeout=10).splitlines()[0]
         if any(streams()):
             raise RuntimeError("Idle device open")
-        visible("Voice")
+        visible("Ready")
         click(START)
         wait_for(True, True)
         visible("Listening")
@@ -136,7 +136,7 @@ with Popen(["pactl", "subscribe"], stdout=PIPE) as changes, Popen([sys.argv[1]])
         visible("Listening")
         click(END)
         wait_for(False, False)
-        visible("Voice")
+        visible("Ready")
         click(QUIT)
         if app.wait(timeout=5):
             raise RuntimeError("Unclean exit")
