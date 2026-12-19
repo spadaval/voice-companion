@@ -3,6 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -s) = Darwin ]] || { echo "Run this script on macOS." >&2; exit 1; }
+# Some Command Line Tools upgrades leave an incomplete libc++ tree ahead
+# of the SDK headers. Check the compiler before changing its search path.
+if ! printf '#include <algorithm>\n' | "${CXX:-c++}" -E -x c++ - >/dev/null 2>&1; then
+    sdk_headers=$(xcrun --sdk macosx --show-sdk-path)/usr/include/c++/v1
+    if [[ -f "$sdk_headers/algorithm" ]]; then
+        export CPLUS_INCLUDE_PATH="$sdk_headers${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+    fi
+fi
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 cargo build --locked
 root="${CARGO_TARGET_DIR:-target}"
 app="$root/Voice Companion.app"
@@ -27,4 +36,7 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
-printf 'Built %s\n' "$app"
+codesign --verify --strict "$app"
+archive="$root/voice-companion-macos-$(uname -m).zip"
+ditto -c -k --keepParent "$app" "$archive"
+printf 'Built %s and %s\n' "$app" "$archive"

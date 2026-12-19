@@ -2,6 +2,20 @@
 
 Start a voice conversation from a floating GPUI pill. The microphone stays off until you start a call. The app uses the Codex CLI on the same computer and sends speech to OpenAI. It has no browser, file, or T3 Code tools.
 
+## Try the Apple silicon prototype
+
+This build targets macOS 14 or newer. I tested startup on an M2 Air running macOS 26.5.2. Microphone capture and voice playback on macOS are unverified.
+
+Unzip the Mac build and open **Voice Companion.app**. Look for the floating pill at the top of the screen. The app has no Dock icon. Choose **Start voice** to make a call and grant microphone access when prompted. Use **End call** and then **×** to quit.
+
+Calls need the Codex CLI on the same Mac signed in with ChatGPT. If needed, install it with [Homebrew](https://formulae.brew.sh/cask/codex) using `brew install --cask codex`. Run `codex login status` in Terminal to check, or `codex login` to sign in. Finder launches also search `/opt/homebrew/bin` and `/usr/local/bin`. For a custom CLI location, quit the app and launch it from its directory with the following command.
+
+```sh
+command -v codex && open --env "PATH=$PATH" --env "COMPANION_CODEX=$(command -v codex)" "Voice Companion.app"
+```
+
+This is an ad hoc signed development build. macOS may block downloaded copies or ask for microphone permission again after an update. You can build locally with the instructions below.
+
 ## Try the Linux prototype
 
 Use an X11 desktop with PulseAudio or PipeWire's PulseAudio service and a working Vulkan driver. Sign in to the Codex CLI with ChatGPT. The tested version was 0.178.0. The companion rejects API-key accounts. Open a terminal in the directory containing the executable and run it.
@@ -10,6 +24,8 @@ Use an X11 desktop with PulseAudio or PipeWire's PulseAudio service and a workin
 codex login status
 ./voice-companion
 ```
+
+## Using the companion
 
 If Codex isn't on PATH, set `COMPANION_CODEX` to the absolute path of the CLI executable. If the CLI is signed out, run `codex login` and choose ChatGPT.
 
@@ -41,12 +57,9 @@ cargo clippy --locked --all-targets -- -D warnings
 
 The executable is under `target/debug/`. Linux uses X11. Native Wayland positioning, real microphone echo, audio device changes, reconnects and long calls have not been verified.
 
-The macOS bundle script adds the microphone usage description and signs the local development bundle. With Xcode, Rust and Codex installed on a Mac, run the following from the checkout. macOS may prompt for microphone access again after a rebuild. This path and Windows builds are untested.
+### Build on a Mac
 
-```sh
-./scripts/bundle-mac
-command -v codex && open --env "PATH=$PATH" --env "COMPANION_CODEX=$(command -v codex)" "target/Voice Companion.app"
-```
+Install stable Rust and the Apple Command Line Tools. Run `./scripts/bundle-mac` on Apple silicon. It builds the native executable, adds the microphone usage description, signs the local development bundle and verifies its signature. The app and `voice-companion-macos-arm64.zip` are in `target/` unless you set `CARGO_TARGET_DIR`. GPUI compiles Metal shaders at runtime. No CLI or account credentials are included in the archive. Windows and Intel Mac builds are untested.
 
 ## Live regression test
 

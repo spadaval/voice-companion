@@ -16,21 +16,40 @@ pub struct Signaling {
     _cwd: tempfile::TempDir,
 }
 
+fn codex_command() -> Command {
+    let mut command =
+        Command::new(std::env::var_os("COMPANION_CODEX").unwrap_or_else(|| "codex".into()));
+    #[cfg(target_os = "macos")]
+    command.env("PATH", mac_cli_path(std::env::var_os("PATH")));
+    command
+        .args(["app-server", "--listen", "stdio://"])
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+// Finder launches with a minimal PATH. Extend only the CLI child's search path
+// so both the native executable and wrappers using /usr/bin/env find Homebrew.
+#[cfg(target_os = "macos")]
+fn mac_cli_path(path: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut path = path
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    path.push(":/opt/homebrew/bin:/usr/local/bin");
+    path
+}
+
 impl Signaling {
     pub async fn open() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let mut child =
-            Command::new(std::env::var_os("COMPANION_CODEX").unwrap_or_else(|| "codex".into()))
-                .args(["app-server", "--listen", "stdio://"])
-                .current_dir(dir.path())
-                .env_remove("OPENAI_API_KEY")
-                .env_remove("CODEX_API_KEY")
-                .kill_on_drop(true)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Codex CLI unavailable")?;
+        let mut child = codex_command()
+            .current_dir(dir.path())
+            .spawn()
+            .context("Codex CLI unavailable")?;
         let lines =
             BufReader::new(child.stdout.take().context("Codex output unavailable")?).lines();
         let mut rpc = Self {
@@ -153,4 +172,19 @@ fn ignores_acknowledgement_and_other_threads() {
     let msg = json!({"method":"thread/realtime/sdp","params":{"threadId":"b","sdp":"answer"}});
     assert_eq!(answer_from(&msg, "a"), None);
     assert_eq!(answer_from(&msg, "b"), Some("answer"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_cli_path_keeps_explicit_directories_first() {
+    let default = mac_cli_path(None);
+    assert_eq!(
+        default,
+        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    );
+    assert_eq!(mac_cli_path(Some("".into())), default);
+    assert_eq!(
+        mac_cli_path(Some("/custom/bin:/bin".into())),
+        "/custom/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+    );
 }
