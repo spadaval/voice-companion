@@ -348,12 +348,23 @@ impl T3 {
                 );
             }
             items.append(rows);
-            if earlier.is_none() {
+            cursor = earlier;
+            if cursor.is_none() {
                 break;
             }
-            cursor = earlier;
         }
-        Ok(follow_up_status(&items, &runs, inbox, source))
+        let status = follow_up_status(&items, &runs, inbox, source);
+        // The oldest visible input may be a steer for a prompt just
+        // outside this window. Do not attribute that run to the steer.
+        if let Some(edge) = cursor
+            && status["match"] == "recent"
+            && items
+                .iter()
+                .any(|i| i["position"] == edge && i["runId"] == status["runId"])
+        {
+            return Ok(json!({"match":"unknown"}));
+        }
+        Ok(status)
     }
 
     async fn read(&mut self, id: &str) -> Result<Value> {
@@ -422,7 +433,7 @@ fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) ->
         matches!(
             run["status"].as_str(),
             Some("queued" | "preparing" | "starting" | "rolled_back")
-        ) || (run["status"] == "cancelled" && run["startedAt"].is_null())
+        ) || run["startedAt"].is_null()
     }) {
         return unknown;
     }
@@ -520,7 +531,7 @@ mod inbox_tests {
                     }
                     Ok(
                         json!({"thread":{"threadId":id,"latestRunId":"other","status":"failed"},
-                        "recentRuns":[{"runId":"other","status":"failed"},{"runId":"accepted-1","status":"completed"}],
+                        "recentRuns":[{"runId":"other","status":"failed","startedAt":"2026-12-17T10:02:00Z"},{"runId":"accepted-1","status":"completed","startedAt":"2026-12-17T10:00:00Z"}],
                         "earlierPosition":3, "items":[
                             {"position":3,"type":"assistant_message","visibility":"local","sourceThreadId":id,
                             "runId":"other","createdBy":"agent","textTruncated":false,"text":message},
@@ -673,7 +684,7 @@ mod inbox_tests {
             "x",
             2,
         );
-        let runs = json!([{"runId":"x","status":"completed"}]);
+        let runs = json!([{"runId":"x","status":"completed","startedAt":"2026-12-17T10:00:00Z"}]);
         let check = |items: &[Value]| follow_up_status(items, &runs, "assistant-inbox", "source");
         assert_eq!(check(&[])["match"], "unknown");
         assert_eq!(check(std::slice::from_ref(&item))["match"], "recent");
@@ -703,9 +714,11 @@ mod inbox_tests {
             "starting",
             "rolled_back",
             "cancelled",
+            "failed",
+            "interrupted",
         ] {
             let hidden = json!([{"runId":"z","status":status,"startedAt":null},
-                {"runId":"x","status":"completed"}]);
+                {"runId":"x","status":"completed","startedAt":"2026-12-17T10:00:00Z"}]);
             assert_eq!(
                 follow_up_status(
                     std::slice::from_ref(&item),
@@ -717,11 +730,35 @@ mod inbox_tests {
             );
         }
         let visible = json!([{"runId":"z","status":"cancelled","startedAt":"2026-12-17T10:00:00Z"},
-            {"runId":"x","status":"completed"}]);
+            {"runId":"x","status":"completed","startedAt":"2026-12-17T10:00:00Z"}]);
         assert_eq!(
             follow_up_status(&[item], &visible, "assistant-inbox", "source")["match"],
             "recent"
         );
+    }
+
+    #[tokio::test]
+    async fn the_window_cannot_start_midway_through_the_matching_run() -> Result<()> {
+        let mut t3 = T3 {
+            fixture: Some(Box::new(|_, _| {
+                let mut rows = vec![incoming(
+                    Some(json!("Ask again\n\nLoRA follow-up for T3 thread: source")),
+                    "x",
+                    8,
+                )];
+                rows.extend(
+                    (9..58).map(|p| json!({"type":"assistant_message","runId":"z","position":p})),
+                );
+                Ok(
+                    json!({"thread":{"threadId":"assistant-inbox"},"items":rows,"earlierPosition":8,
+                    "recentRuns":[{"runId":"x","status":"completed","startedAt":"2026-12-17T10:00:00Z"}]}),
+                )
+            })),
+            ..T3::default()
+        };
+        let status = t3.inbox_status("assistant-inbox", "source").await?;
+        assert_eq!(status["match"], "unknown");
+        Ok(())
     }
 
     #[tokio::test]
