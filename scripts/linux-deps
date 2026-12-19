@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Ubuntu 24.04 build hosts only.
+set -euo pipefail
+# shellcheck source=/dev/null
+source /etc/os-release
+[[ $ID == ubuntu && $VERSION_CODENAME == noble ]] || { echo "Ubuntu 24.04 required." >&2; exit 1; }
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg build-essential pkg-config
+key=$(mktemp)
+trap 'rm -f "$key"' EXIT
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor >"$key"
+fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1=="pub"{primary=1} $1=="fpr" && primary {print $10;primary=0}')
+[[ $fingerprint == 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421 ]] || { echo "Unexpected LLVM key" >&2; exit 1; }
+sudo install -m644 "$key" /usr/share/keyrings/voice-llvm.gpg
+echo 'deb [signed-by=/usr/share/keyrings/voice-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' |sudo tee /etc/apt/sources.list.d/voice-llvm.list
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends clang-21 libclang-21-dev libglib2.0-dev libfontconfig-dev libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-x11-dev libegl-dev libvulkan-dev libzstd-dev libasound2-dev libpulse-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libssl-dev

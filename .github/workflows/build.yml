@@ -1,0 +1,71 @@
+name: Native builds
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    timeout-minutes: 60
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build and check the Apple silicon bundle
+        run: |
+          test "$(uname -m)" = arm64
+          rustup default stable
+          ./scripts/bundle-mac
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --locked
+          unzip -t target/voice-companion-macos-arm64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: target/voice-companion-macos-arm64.zip
+          archive: false
+          if-no-files-found: error
+
+  linux:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-21
+      CXX: clang++-21
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: ./scripts/linux-deps
+      - name: Build and test
+        run: |
+          rustup default stable
+          cargo test --locked
+          cargo build --locked
+          strip target/debug/voice-companion
+          mkdir voice-companion-linux-x86_64
+          cp README.md target/debug/voice-companion voice-companion-linux-x86_64/
+          tar czf voice-companion-linux-x86_64.tar.gz voice-companion-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: voice-companion-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+
+  windows:
+    timeout-minutes: 60
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: voice-companion-windows-x86_64
+          path: target/debug/voice-companion.exe
+          if-no-files-found: error

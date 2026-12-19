@@ -46,7 +46,7 @@ The colored bars reflect activity inferred from transcript events. They are not 
 
 Use stable Rust (tested with 1.100.1). GPUI and WebRTC require a native toolchain. The WebRTC build fetches a prebuilt library. Use a build machine for a cold build.
 
-On Ubuntu install Clang 21 or newer, pkg-config, GLib, fontconfig, X11, XCB, xkbcommon, EGL, Vulkan and zstd development packages. On the build VM we used the following commands.
+On a fresh Ubuntu 24.04 build host, review and run `./scripts/linux-deps` to add the LLVM apt source and install the native build dependencies. Then run
 
 ```sh
 export CC=clang-21 CXX=clang++-21
@@ -64,3 +64,16 @@ Install stable Rust and the Apple Command Line Tools. Run `./scripts/bundle-mac`
 ## Live regression test
 
 `./tests/live-linux /absolute/path/to/voice-companion` uses the signed-in account for two short calls. It needs Xvfb, xauth, xdotool, Python 3, espeak-ng, PulseAudio and its utilities. It creates a private display and a private audio server with synthetic input and a separate output monitor. It checks idle, actual capture and playback stream changes, incoming audio energy, speaker suppression during Interrupt, audible follow-up with the same microphone stream, replacement of both streams on Reset, hangup and exit. It does not evaluate speech accuracy or physical devices.
+
+## Download or publish a build
+
+Sign in to GitHub, open **Actions → Native builds**, choose a tag run, then download the artifact for your platform. The Mac ZIP is ad hoc signed. Linux and experimental Windows builds are unsigned. These are development builds. Windows requires a native Codex executable on PATH or in `COMPANION_CODEX`.
+
+Maintainers can build a reviewed commit by choosing an unused version and pushing that tag explicitly. For example, for version 0.1.0 run
+
+```sh
+git tag -a v0.1.0 -m 'Voice Companion 0.1.0'
+git push origin refs/tags/v0.1.0
+```
+
+Only pushes of tags matching `v*` trigger the workflow. It uploads run artifacts and never creates a tag or a GitHub Release.
