@@ -204,6 +204,10 @@ impl Tools {
                 | "browser_type"
                 | "browser_navigate"
         );
+        if name == "t3_follow_up" && !self.wrote && !self.t3.selected_source(args) {
+            return json!({"success":false, "contentItems":[{"type":"inputText",
+                "text":"Select the intended source with t3_select first. No action was requested."}]});
+        }
         let result = if write && self.wrote {
             Err(anyhow::anyhow!("Only one write per request"))
         } else {
@@ -481,4 +485,24 @@ mod integration {
             }=>anyhow::bail!("UI closed")
         }
     }
+}
+
+#[tokio::test]
+async fn missing_follow_up_selection_can_be_corrected_before_approval() {
+    let (ui, prompts) = async_channel::unbounded();
+    let mut tools = Tools {
+        browser: Browser::default(),
+        t3: T3::default(),
+        ui,
+        wrote: false,
+    };
+    let result = tools
+        .invoke(
+            "t3_follow_up",
+            &json!({"threadId":"x","message":"Check the plan"}),
+        )
+        .await;
+    assert_eq!(result["success"], false);
+    assert!(result.to_string().contains("t3_select"));
+    assert!(!tools.wrote && prompts.is_empty());
 }

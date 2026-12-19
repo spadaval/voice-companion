@@ -94,7 +94,9 @@ With the T3 connection enabled, set `COMPANION_T3_INBOX` to the ID of
 your existing private assistant thread. In a Life on Rails setup use the
 same destination as `LOR_CHANNEL_THREAD`. Supply just the ID. Do not
 copy the server's env file. Leave the variable unset to omit these
-tools. Changing it requires restarting the client.
+tools. Changing it requires restarting the client. While configured,
+the inbox is excluded from thread lists, search, reads, watches and ordinary
+sends. The client also drops inherited inbox messages when reading a fork.
 
 1. Ask LoRA to find the T3 thread about the radio. Correct the selection
    if needed. Selecting a thread can be done without reading its messages.
@@ -108,9 +110,11 @@ tools. Changing it requires restarting the client.
 4. In a new call, select the source again and ask for the follow-up's
    status. The client checks up to 50 recent inbox messages and 50 runs
    locally. It returns only the matching run ID and status to the worker.
-   Multiple matches, a missing message or a missing run require checking
-   the original inbox. A completed run alone cannot establish that an
-   external action succeeded.
+   T3 can split that window into several pages. Queued work may have no
+   visible message until it starts. A queued run, a cut-off incoming MCP
+   message, multiple matches or missing evidence can leave the result
+   uncertain. Check the original inbox in T3. A completed run alone cannot
+   establish that an external action succeeded.
 
 The voice client never resends an uncertain handoff. Asking again and
 approving again creates another request. The client keeps no local

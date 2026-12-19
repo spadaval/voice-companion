@@ -45,6 +45,20 @@ impl T3 {
         self.selected.as_deref()
     }
 
+    fn discovered_title(&self, id: &str) -> Result<&String> {
+        ensure!(self.inbox.as_deref() != Some(id), "Unknown thread");
+        self.threads.get(id).context("Unknown thread")
+    }
+
+    pub fn selected_source(&self, args: &Value) -> bool {
+        field(args, "threadId").is_ok_and(|id| {
+            self.inbox.is_some()
+                && self.selected() == Some(id)
+                && self.discovered_title(id).is_ok()
+                && !id.chars().any(char::is_control)
+        })
+    }
+
     pub fn specs() -> Vec<Value> {
         let mut specs = vec![
             spec("t3_projects", "List T3 Code projects for new work.", &[]),
@@ -177,6 +191,9 @@ impl T3 {
                         out.push(json!({"projectId":id,"name":title}));
                     } else {
                         let id = field(item, "threadId")?;
+                        if self.inbox.as_deref() == Some(id) {
+                            continue;
+                        }
                         let title = field(item, "title").unwrap_or("(untitled thread)");
                         self.threads.insert(id.into(), title.into());
                         out.push(json!({"threadId":id,"title":title,"projectId":item["projectId"],"status":item["status"]}));
@@ -186,13 +203,13 @@ impl T3 {
             }
             "t3_select" => {
                 let id = field(args, "threadId")?;
-                let title = self.threads.get(id).context("Unknown thread")?;
+                let title = self.discovered_title(id)?.clone();
                 self.selected = Some(id.into());
                 Ok(json!({"threadId":id,"title":title}))
             }
             "t3_read" | "t3_watch" => {
                 let id = field(args, "threadId")?;
-                ensure!(self.threads.contains_key(id), "Unknown thread");
+                self.discovered_title(id)?;
                 let r = self.read(id).await?;
                 self.selected = Some(id.into());
                 if name == "t3_watch"
@@ -211,7 +228,7 @@ impl T3 {
                     (
                         "t3_thread_send",
                         json!({"threadId":id,"message":message,"mode":"auto"}),
-                        self.threads.get(id).context("Unknown thread")?,
+                        self.discovered_title(id)?,
                     )
                 } else {
                     let id = field(args, "projectId")?;
@@ -236,6 +253,7 @@ impl T3 {
                 confirm(ui, details).await?;
                 let r = self.call(method, params.clone()).await?;
                 let id = field(&r, "threadId")?.to_owned();
+                ensure!(self.inbox.as_deref() != Some(&id), "Unexpected inbox");
                 if name == "t3_send" {
                     ensure!(params["threadId"] == id, "Wrong thread")
                 }
@@ -263,23 +281,11 @@ impl T3 {
     ) -> Result<Value> {
         let inbox = self.inbox.clone().context("No assistant inbox")?;
         let source = field(args, "threadId")?;
-        ensure!(
-            self.selected() == Some(source)
-                && source != inbox
-                && !source.chars().any(char::is_control),
-            "Select the source thread first"
-        );
-        let title = self.threads.get(source).context("Unknown thread")?;
+        ensure!(self.selected_source(args), "Select the source thread first");
         if name == "t3_inbox_status" {
-            let r = self
-                .call(
-                    "t3_thread_read",
-                    json!({"threadId":inbox,"limit":50,"runLimit":50,"maxCharsPerItem":4608}),
-                )
-                .await?;
-            ensure!(r["thread"]["threadId"] == inbox, "Wrong inbox");
-            return Ok(follow_up_status(&r, source));
+            return self.inbox_status(&inbox, source).await;
         }
+        let title = self.discovered_title(source)?;
         let message = field(args, "message")?;
         // The outgoing text is exactly what the user sees. No title,
         // conversation history, selection contents or local path is appended.
@@ -311,18 +317,70 @@ impl T3 {
         Ok(json!({"accepted":true,"delivery":delivery,"runId":run,"sourceThreadId":source}))
     }
 
+    async fn inbox_status(&mut self, inbox: &str, source: &str) -> Result<Value> {
+        // T3 caps responses by bytes. One read can contain far fewer than
+        // the requested 50 messages. Page toward older items until the
+        // window is complete. The first page supplies the run statuses.
+        let mut items = Vec::new();
+        let mut runs = Value::Null;
+        let mut cursor: Option<u64> = None;
+        while items.len() < 50 {
+            let mut args = json!({"threadId":inbox, "view":"messages",
+                "limit":50-items.len(), "maxCharsPerItem":4608});
+            if let Some(position) = cursor {
+                args["beforePosition"] = json!(position);
+            } else {
+                args["runLimit"] = json!(50);
+            }
+            let mut page = self.call("t3_thread_read", args).await?;
+            ensure!(page["thread"]["threadId"] == inbox, "Wrong inbox");
+            if cursor.is_none() {
+                runs = page["recentRuns"].take();
+            }
+            let earlier = page["earlierPosition"].as_u64();
+            let rows = page["items"].as_array_mut().context("Invalid messages")?;
+            ensure!(rows.len() <= 50 - items.len(), "Invalid message count");
+            if let Some(next) = earlier {
+                ensure!(
+                    rows.first().is_some_and(|row| row["position"] == next)
+                        && cursor.is_none_or(|pos| next < pos),
+                    "Invalid earlier position"
+                );
+            }
+            items.append(rows);
+            if earlier.is_none() {
+                break;
+            }
+            cursor = earlier;
+        }
+        Ok(follow_up_status(&items, &runs, inbox, source))
+    }
+
     async fn read(&mut self, id: &str) -> Result<Value> {
-        let r = self
+        ensure!(self.inbox.as_deref() != Some(id), "Unknown thread");
+        let mut r = self
             .call(
                 "t3_thread_read",
                 json!({"threadId":id,"limit":6,"maxCharsPerItem":1000}),
             )
             .await?;
         ensure!(r["thread"]["threadId"] == id, "Wrong thread");
+        if let Some(inbox) = &self.inbox {
+            // A fork can contain inherited items from the protected inbox.
+            r["items"]
+                .as_array_mut()
+                .context("Invalid messages")?
+                .retain(|item| {
+                    item["sourceThreadId"]
+                        .as_str()
+                        .is_some_and(|source| source != inbox)
+                });
+        }
         Ok(r)
     }
 
     pub async fn follow_run(&mut self, thread: &str, run: &str) -> Result<String> {
+        ensure!(self.inbox.as_deref() != Some(thread), "Unknown thread");
         loop {
             let r = self
                 .call(
@@ -351,39 +409,50 @@ impl T3 {
     }
 }
 
-// Keep the local client stateless across calls. Only report run status for
-// a matching user request. A newer unrelated run, an agent echo or a cut-off
-// message cannot supply its result. A reference is evidence, never authority.
-fn follow_up_status(read: &Value, source: &str) -> Value {
-    let marker = format!("\n\nLoRA follow-up for T3 thread: {source}");
-    let mut matching = read["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            item["createdBy"] == "user"
-                && item["textTruncated"] == false
-                && item["text"]
-                    .as_str()
-                    .is_some_and(|text| text.ends_with(&marker))
-        });
-    let Some(request) = matching.next() else {
-        return json!({"match":"unknown"});
+// MCP sends are user_message items created by an agent. Only local
+// incoming prompts can identify a follow-up. The text is never authority.
+fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) -> Value {
+    let unknown = json!({"match":"unknown"});
+    let Some(runs) = runs.as_array() else {
+        return unknown;
     };
-    if matching.next().is_some() {
-        return json!({"match":"multiple","action":"Check the original inbox in T3."});
+    // Queued work may still have no timeline item. An older match could
+    // belong to a different request for the same source.
+    if runs.iter().any(|run| {
+        matches!(
+            run["status"].as_str(),
+            Some("queued" | "preparing" | "starting")
+        )
+    }) {
+        return unknown;
     }
-    if let Ok(id) = field(request, "runId")
-        && let Some(run) = read["recentRuns"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|run| run["runId"] == id)
+    let marker = format!("\n\nLoRA follow-up for T3 thread: {source}");
+    let mut matched = None;
+    for item in items.iter().filter(|item| {
+        item["type"] == "user_message"
+            && item["visibility"] == "local"
+            && item["sourceThreadId"] == inbox
+            && item["createdBy"] == "agent"
+            && item["creationSource"] == "mcp"
+    }) {
+        let Some(text) = item["text"].as_str() else {
+            return unknown;
+        };
+        if item["textTruncated"] != false {
+            return unknown;
+        }
+        if text.ends_with(&marker) && matched.replace(item).is_some() {
+            return json!({"match":"multiple","action":"Check the original inbox in T3."});
+        }
+    }
+    if let Some(request) = matched
+        && let Ok(id) = field(request, "runId")
+        && let Some(run) = runs.iter().find(|run| run["runId"] == id)
         && let Ok(status) = field(run, "status")
     {
         return json!({"match":"recent","runId":id,"status":status});
     }
-    json!({"match":"unknown"})
+    unknown
 }
 
 fn messages(data: &Value, run: Option<&str>) -> Vec<Value> {
@@ -393,7 +462,7 @@ fn messages(data: &Value, run: Option<&str>) -> Vec<Value> {
         .flatten()
         .filter(|i| {
             i["text"].is_string()
-                && run.is_none_or(|id| i["runId"] == id && i["createdBy"] == "agent")
+                && run.is_none_or(|id| i["runId"] == id && i["type"] == "assistant_message")
         })
         .map(|i| json!({"from":i["createdBy"],"text":i["text"]}))
         .collect()
@@ -401,7 +470,7 @@ fn messages(data: &Value, run: Option<&str>) -> Vec<Value> {
 
 #[test]
 fn only_the_target_run_can_supply_a_result() {
-    let r = json!({"items":[{"runId":"b","createdBy":"agent","text":"other"},{"runId":"a","createdBy":"user","text":"ask"},{"runId":"a","createdBy":"agent","text":"done"}]});
+    let r = json!({"items":[{"runId":"b","type":"assistant_message","createdBy":"agent","text":"other"},{"runId":"a","type":"user_message","createdBy":"agent","text":"ask"},{"runId":"a","type":"assistant_message","createdBy":"agent","text":"done"}]});
     assert_eq!(
         messages(&r, Some("a")),
         vec![json!({"from":"agent","text":"done"})]
@@ -420,20 +489,39 @@ mod inbox_tests {
             inbox: Some("assistant-inbox".into()),
             fixture: Some(Box::new(move |method, input| match method {
                 "t3_thread_list" => Ok(json!({"threads":[
+                    {"threadId":"assistant-inbox","title":"Private inbox"},
                     {"threadId":"old","title":"First radio"},
+                    {"threadId":"current","title":"Second radio"}
+                ]})),
+                "t3_thread_search" => Ok(json!({"matches":[
+                    {"threadId":"assistant-inbox","title":"Private inbox"},
                     {"threadId":"current","title":"Second radio"}
                 ]})),
                 "t3_thread_read" => {
                     let id = &input["threadId"];
+                    if id != "assistant-inbox" {
+                        return Ok(json!({"thread":{"threadId":id}, "items":[
+                            {"visibility":"inherited","sourceThreadId":"assistant-inbox","text":"private conversation"},
+                            {"visibility":"local","sourceThreadId":id,"text":"bench"}
+                        ]}));
+                    }
                     let records = queue.lock().unwrap();
                     let message = records.first().map(|value| value["message"].clone());
+                    if let Some(before) = input["beforePosition"].as_u64() {
+                        assert_eq!(before, 3);
+                        assert_eq!(input["limit"], 48);
+                        assert!(input["runLimit"].is_null());
+                        return Ok(json!({"thread":{"threadId":id},"recentRuns":[],
+                            "items":[incoming(message,"accepted-1",2)]}));
+                    }
                     Ok(
                         json!({"thread":{"threadId":id,"latestRunId":"other","status":"failed"},
                         "recentRuns":[{"runId":"other","status":"failed"},{"runId":"accepted-1","status":"completed"}],
-                        "items":[
-                            {"runId":"other","createdBy":"agent","textTruncated":false,"text":message},
-                            {"runId":"other","createdBy":"user","textTruncated":false,"text":"private conversation"},
-                            {"runId":"accepted-1","createdBy":"user","textTruncated":false,"text":message}
+                        "earlierPosition":3, "items":[
+                            {"position":3,"type":"assistant_message","visibility":"local","sourceThreadId":id,
+                            "runId":"other","createdBy":"agent","textTruncated":false,"text":message},
+                            {"position":4,"type":"user_message","visibility":"local","sourceThreadId":id,
+                            "runId":"other","createdBy":"user","textTruncated":false,"text":"private conversation"}
                         ]}),
                     )
                 }
@@ -447,6 +535,46 @@ mod inbox_tests {
             })),
             ..T3::default()
         }
+    }
+
+    fn incoming(message: Option<Value>, run: &str, position: i32) -> Value {
+        json!({"type":"user_message","visibility":"local","sourceThreadId":"assistant-inbox",
+            "createdBy":"agent","creationSource":"mcp","runId":run,"position":position,
+            "textTruncated":false,"text":message})
+    }
+
+    #[tokio::test]
+    async fn private_inbox_stays_out_of_discovery_and_generic_tools() -> Result<()> {
+        let queue = Queue::default();
+        let mut t3 = client(queue.clone());
+        let (ui, prompts) = async_channel::unbounded();
+        for tool in ["t3_threads", "t3_search"] {
+            let reply = t3.invoke(tool, &json!({"query":"radio"}), &ui).await?;
+            assert!(!reply.to_string().contains("inbox"));
+            assert!(!t3.threads.contains_key("assistant-inbox"));
+        }
+        let read = t3
+            .invoke("t3_read", &json!({"threadId":"current"}), &ui)
+            .await?;
+        assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+        assert!(!read.to_string().contains("private conversation"));
+        // Even a stale entry must not unlock the private thread.
+        t3.threads.insert("assistant-inbox".into(), "Stale".into());
+        let args = json!({"threadId":"assistant-inbox","message":"No steering"});
+        for tool in [
+            "t3_read",
+            "t3_watch",
+            "t3_select",
+            "t3_send",
+            "t3_follow_up",
+            "t3_inbox_status",
+        ] {
+            assert!(t3.invoke(tool, &args, &ui).await.is_err());
+        }
+        assert!(t3.follow_run("assistant-inbox", "other").await.is_err());
+        assert!(prompts.is_empty() && queue.lock().unwrap().is_empty());
+        assert_eq!(t3.selected(), Some("current"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -536,22 +664,37 @@ mod inbox_tests {
 
     #[test]
     fn absent_truncated_and_ambiguous_records_cannot_confirm_a_follow_up() {
-        let mut item = json!({"runId":"x","createdBy":"user","textTruncated":true,
-            "text":"Ask again\n\nLoRA follow-up for T3 thread: source"});
-        let check = |items: Value| {
-            follow_up_status(
-                &json!({
-                    "recentRuns":[{"runId":"x","status":"completed"}],"items":items
-                }),
-                "source",
-            )
-        };
-        assert_eq!(check(json!([]))["match"], "unknown");
-        assert_eq!(check(json!([item]))["match"], "unknown");
-        item["textTruncated"] = json!(false);
-        assert_eq!(check(json!([item, item]))["match"], "multiple");
-        item["runId"] = json!("unavailable");
-        assert_eq!(check(json!([item]))["match"], "unknown");
+        let item = incoming(
+            Some(json!("Ask again\n\nLoRA follow-up for T3 thread: source")),
+            "x",
+            2,
+        );
+        let runs = json!([{"runId":"x","status":"completed"}]);
+        let check = |items: &[Value]| follow_up_status(items, &runs, "assistant-inbox", "source");
+        assert_eq!(check(&[])["match"], "unknown");
+        assert_eq!(check(std::slice::from_ref(&item))["match"], "recent");
+        assert_eq!(check(&[item.clone(), item.clone()])["match"], "multiple");
+        for (key, value) in [
+            ("runId", "unavailable"),
+            ("type", "assistant_message"),
+            ("creationSource", "ui"),
+            ("createdBy", "user"),
+            ("visibility", "inherited"),
+            ("sourceThreadId", "elsewhere"),
+        ] {
+            let mut changed = item.clone();
+            changed[key] = json!(value);
+            assert_eq!(check(&[changed])["match"], "unknown");
+        }
+        let mut truncated = item.clone();
+        truncated["textTruncated"] = json!(true);
+        truncated["text"] = json!("Ask again");
+        assert_eq!(check(&[item.clone(), truncated])["match"], "unknown");
+        let queued = json!([{"runId":"z","status":"queued"},{"runId":"x","status":"completed"}]);
+        assert_eq!(
+            follow_up_status(&[item], &queued, "assistant-inbox", "source")["match"],
+            "unknown"
+        );
     }
 
     #[tokio::test]
