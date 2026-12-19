@@ -12,6 +12,7 @@ if ! printf '#include <algorithm>\n' | "${CXX:-c++}" -E -x c++ - >/dev/null 2>&1
     fi
 fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+cargo test --locked
 cargo build --locked
 root="${CARGO_TARGET_DIR:-target}"
 app="$root/Voice Companion.app"

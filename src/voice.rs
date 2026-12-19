@@ -1,4 +1,7 @@
-use crate::codex::Signaling;
+use crate::{
+    codex::Server,
+    jobs::{self, Approval},
+};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::{Receiver, Sender};
 use libwebrtc::{
@@ -113,7 +116,7 @@ impl State {
 
 // There is only one media owner. A reset drops the old connection (and all
 // of its event receivers) before setting up a new one.
-pub async fn run(actions: Receiver<Action>, states: Sender<State>) {
+pub async fn run(actions: Receiver<Action>, states: Sender<State>, ui: Sender<Approval>) {
     let mut state = State::default();
     loop {
         if !state.active() {
@@ -126,7 +129,7 @@ pub async fn run(actions: Receiver<Action>, states: Sender<State>) {
             }
             continue;
         }
-        let result = call(&actions, &states, &mut state).await;
+        let result = call(&actions, &states, &mut state, ui.clone()).await;
         match result {
             Ok(Some(action)) => state.apply(action),
             Ok(None) => return,
@@ -147,6 +150,7 @@ fn reason(error: &anyhow::Error) -> &'static str {
     let message = error.to_string();
     for label in [
         "Codex CLI unavailable",
+        "Invalid MCP configuration",
         "Run codex login first",
         "Codex rejected voice setup",
         "Codex did not detach",
@@ -270,7 +274,7 @@ impl Call {
                     .playout_device_name(i))?),
             "No speaker"
         );
-        let rpc = Signaling::open().await?;
+        let rpc = Server::open().await?;
         let pc = f.create_peer_connection(Default::default())?;
         let track = f.create_device_audio_track("microphone");
         track.set_enabled(false);
@@ -345,24 +349,6 @@ impl Call {
         call.verify_silent()?;
         Ok(call)
     }
-}
-
-// No worker or tools in the voice prototype. Resolve handoffs explicitly so
-// Live doesn't wait for the detached Codex process or claim an action ran.
-fn handoff(v: &Value, seen: &mut HashSet<String>, interrupted: bool) -> Option<Value> {
-    let id = v["item"]["id"].as_str()?;
-    if !seen.insert(id.to_owned()) {
-        return None;
-    }
-    let message = if interrupted {
-        "The user interrupted this request. No external action was performed. Stay silent and wait for the next request."
-    } else {
-        "Voice only. No external action was performed. Answer directly from your own knowledge if possible. Otherwise say that tools are not connected yet."
-    };
-    Some(
-        json!({"type":"delegation.context.append","delegation_item_id":id,
-        "channel":"speakable","content":[{"type":"input_text","text":message}]}),
-    )
 }
 
 // Codex v3 accepts a speakable context item, not Realtime's response.cancel.
@@ -449,6 +435,7 @@ async fn call(
     actions: &Receiver<Action>,
     states: &Sender<State>,
     state: &mut State,
+    ui: Sender<Approval>,
 ) -> Result<Option<Action>> {
     let connecting = time::timeout(Duration::from_secs(25), Call::open());
     tokio::pin!(connecting);
@@ -471,6 +458,11 @@ async fn call(
     state.phase = Phase::Listening;
     states.send(*state).await?;
     let mut seen = HashSet::new();
+    let (submit, inbox) = async_channel::unbounded();
+    let (replies, results) = async_channel::unbounded();
+    let worker = jobs::run(inbox, replies, ui);
+    tokio::pin!(worker);
+    let mut current = None;
     let mut quiet = Instant::now();
     let mut interrupt = Interrupt::default();
     loop {
@@ -503,9 +495,9 @@ async fn call(
                     "session.context.appended" => interrupt.acknowledged(state, &v),
                     "session.closed" => bail!("Live session closed"),
                     "delegation.created" => {
-                        if let Some(message) = handoff(&v, &mut seen, state.interrupted()) {
-                            call.channel.send(&serde_json::to_vec(&message)?, false)
-                                .context("Voice disconnected")?;
+                        if let Some(request) = jobs::Request::parse(&v,&mut seen) {
+                            current = Some(request.id.clone());
+                            submit.try_send(request).map_err(|_|anyhow::anyhow!("Worker closed"))?;
                         }
                     }
                     "input_transcript.added" | "output_transcript.added" => {
@@ -515,6 +507,14 @@ async fn call(
                     _ => (),
                 }
             },
+            reply = results.recv() => {
+                let (id,text) = reply?;
+                if current.as_ref()==Some(&id) && !state.interrupted() {
+                    call.channel.send(&serde_json::to_vec(&jobs::append(&id,&text))?,false)
+                        .context("Voice disconnected")?;
+                }
+            }
+            _ = &mut worker => bail!("Worker closed"),
             _ = time::sleep_until(quiet), if matches!(state.phase, Phase::Speaking | Phase::Hearing) => {
                 state.phase = Phase::Listening;
             }
@@ -549,7 +549,9 @@ mod tests {
             ..State::default()
         };
         assert!(matches!(
-            call(&rx, &states, &mut state).await.unwrap(),
+            call(&rx, &states, &mut state, async_channel::unbounded().0)
+                .await
+                .unwrap(),
             Some(Action::End)
         ));
         assert!(!updates.try_recv().unwrap().controls.mic);
@@ -652,25 +654,5 @@ mod tests {
             }
         );
         assert_eq!(state.phase, Phase::Connecting);
-    }
-    #[test]
-    fn handoff_is_answered_once_per_id() {
-        let mut seen = HashSet::new();
-        let event = json!({"item":{"id":"task1"}});
-        assert_eq!(
-            handoff(&event, &mut seen, false).unwrap()["delegation_item_id"],
-            "task1"
-        );
-        assert!(handoff(&event, &mut seen, true).is_none());
-        let pending = json!({"item":{"id":"task2"}});
-        let reply = handoff(&pending, &mut seen, true).unwrap();
-        assert!(
-            reply["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Stay silent")
-        );
-        assert!(handoff(&pending, &mut seen, false).is_none());
-        assert!(handoff(&json!({}), &mut seen, false).is_none());
     }
 }

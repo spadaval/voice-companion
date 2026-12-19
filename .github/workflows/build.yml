@@ -19,7 +19,6 @@ jobs:
           test "$(uname -m)" = arm64
           rustup default stable
           ./scripts/bundle-mac
-          MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --locked
           unzip -t target/voice-companion-macos-arm64.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

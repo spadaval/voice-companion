@@ -1,5 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod browser;
 mod codex;
+mod jobs;
+mod privacy;
+mod t3;
 mod voice;
 use gpui::{prelude::*, *};
 use voice::{Action, Phase, State};
@@ -8,6 +12,7 @@ const MINT: u32 = 0x8ff2cd;
 const CORAL: u32 = 0xff8d81;
 const INK: u32 = 0x14191e;
 struct Pill {
+    approval: Option<jobs::Approval>,
     state: State,
     send: async_channel::Sender<Action>,
     hint: Option<&'static str>,
@@ -133,6 +138,11 @@ impl Render for Pill {
                 MINT,
             ),
         };
+        let subtitle = if self.approval.is_some() {
+            "Review below"
+        } else {
+            subtitle
+        };
         let caption = format!("Voice Companion · {title} · {subtitle}");
         if window.window_title() != caption {
             window.set_window_title(&caption);
@@ -253,8 +263,10 @@ impl Render for Pill {
                 )
                 .child(self.button(cx, "Quit", X, None, 0xc7cfd6))
         };
-        div()
-            .size_full()
+        let bar = div()
+            .w_full()
+            .h(px(58.))
+            .flex_none()
             .flex()
             .items_center()
             .rounded_full()
@@ -264,18 +276,68 @@ impl Render for Pill {
             .pl(px(20.))
             .pr(px(10.))
             .child(label)
-            .child(buttons)
+            .child(buttons);
+        let mut layout = div().size_full().flex().flex_col().child(bar);
+        if let Some(prompt) = &self.approval {
+            let decision = |label: &'static str, allow: bool| {
+                let answer = prompt.answer.clone();
+                div()
+                    .id(label)
+                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(if allow { MINT } else { CORAL }))
+                    .text_color(rgb(INK))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(move |_, _, _| {
+                        let _ = answer.try_send(allow);
+                    })
+            };
+            layout = layout.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(INK))
+                    .rounded_xl()
+                    .p_3()
+                    .gap_2()
+                    .text_color(rgb(0xf4f6fb))
+                    .text_sm()
+                    .child("Allow this action once?")
+                    .child(
+                        div()
+                            .id("details")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .text_size(px(13.))
+                            .child(prompt.details.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(decision("Deny", false))
+                            .child(decision("Allow once", true)),
+                    ),
+            );
+        }
+        layout
     }
 }
 fn main() {
     let (send, actions) = async_channel::unbounded();
     let (states, updates) = async_channel::unbounded();
+    let (ui, approvals) = async_channel::unbounded::<jobs::Approval>();
     let worker = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("voice runtime")
-            .block_on(voice::run(actions, states))
+            .block_on(voice::run(actions, states, ui))
     });
     let shutdown = send.clone();
     gpui_platform::application().run(move |cx| {
@@ -305,7 +367,7 @@ fn main() {
             app_id: Some("dev.voice.companion".into()),
             ..Default::default()
         };
-        let opened = cx.open_window(options, move |_, cx| {
+        let opened = cx.open_window(options, move |window, cx| {
             cx.new(move |cx: &mut Context<Pill>| {
                 cx.spawn(async move |this, cx| {
                     while let Ok(state) = updates.recv().await {
@@ -331,7 +393,38 @@ fn main() {
                     });
                 })
                 .detach();
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(prompt) = approvals.recv().await {
+                        let answer = prompt.answer.clone();
+                        if answer.is_closed() {
+                            continue;
+                        }
+                        if this
+                            .update_in(cx, |pill, window, cx| {
+                                window.resize(size(px(410.), px(350.)));
+                                pill.approval = Some(prompt);
+                                cx.notify()
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        answer.closed().await;
+                        if this
+                            .update_in(cx, |pill, window, cx| {
+                                window.resize(size(px(410.), px(58.)));
+                                pill.approval = None;
+                                cx.notify()
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                })
+                .detach();
                 Pill {
+                    approval: None,
                     send,
                     state: State::default(),
                     hint: None,
