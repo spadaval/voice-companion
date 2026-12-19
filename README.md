@@ -113,8 +113,10 @@ sends. The client also drops inherited inbox messages when reading a fork.
    T3 can split that window into several pages. Queued work may have no
    visible message until it starts. A queued run, a cut-off incoming MCP
    message, multiple matches or missing evidence can leave the result
-   uncertain. Check the original inbox in T3. A completed run alone cannot
-   establish that an external action succeeded.
+   uncertain. The same applies to rolled-back or never-started work and
+   runs with multiple inputs. A reference can identify a recent matching
+   prompt. It cannot prove who wrote it. Check the original inbox in T3.
+   A completed run alone cannot establish that an external action succeeded.
 
 The voice client never resends an uncertain handoff. Asking again and
 approving again creates another request. The client keeps no local
