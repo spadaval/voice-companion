@@ -85,7 +85,14 @@ fn a_correction_cannot_authorize_a_different_or_disguised_send() {
     let red = &choices[0].handle;
     let blue = &choices[1].handle;
     let intent = |args: Value, selected: Option<&str>, enabled: bool| {
-        choose("project_follow_up", &args, &choices, selected, enabled)
+        let mut proposal = args;
+        proposal["name"] = json!("project_follow_up");
+        choose(
+            &json!({"intent":proposal}).to_string(),
+            &choices,
+            selected,
+            enabled,
+        )
     };
     let valid = json!({"handle":blue,"message":"Check the radio."});
     assert!(intent(valid.clone(), None, true).is_err());
@@ -100,7 +107,155 @@ fn a_correction_cannot_authorize_a_different_or_disguised_send() {
     ] {
         assert!(intent(args, Some(blue), true).is_err());
     }
-    assert!(choose("t3_read", &json!({"handle":red}), &choices, None, true).is_err());
+    assert!(
+        choose(
+            &json!({"intent":{"name":"t3_read","handle":red}}).to_string(),
+            &choices,
+            None,
+            true
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_selector_can_only_propose_a_follow_up_for_the_open_card() {
+    let (_dir, access) = fixture();
+    let choices = access.list();
+    let blue = &choices[1].handle;
+    for (selected, connected, expected) in [
+        (
+            None,
+            false,
+            vec!["project_answer", "clarify", "inbox_unavailable"],
+        ),
+        (
+            None,
+            true,
+            vec!["project_answer", "clarify", "project_status"],
+        ),
+        (
+            Some("revoked"),
+            true,
+            vec!["project_answer", "clarify", "project_status"],
+        ),
+        (
+            Some(blue.as_str()),
+            true,
+            vec![
+                "project_answer",
+                "clarify",
+                "project_status",
+                "project_follow_up",
+            ],
+        ),
+    ] {
+        let schema = selection_schema(&choices, selected, connected);
+        let items = schema["properties"]["intent"]["anyOf"].as_array().unwrap();
+        let names = items
+            .iter()
+            .map(|v| v["properties"]["name"]["enum"][0].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+        for item in items {
+            assert_eq!(item["additionalProperties"], false);
+            if item["properties"]["name"]["enum"][0] == "project_follow_up" {
+                assert_eq!(item["properties"]["handle"]["enum"], json!([blue]));
+            }
+        }
+        assert_eq!(
+            items[0]["properties"]["handle"]["enum"],
+            json!([choices[0].handle, blue])
+        );
+        assert!(!schema.to_string().contains("Ferry"));
+    }
+}
+
+#[test]
+fn only_a_single_known_intent_can_leave_the_selector() {
+    let (_dir, access) = fixture();
+    let choices = access.list();
+    let handle = &choices[1].handle;
+    let select = |s: &str| choose(s, &choices, Some(handle), true);
+    assert!(
+        matches!(select(&json!({"intent":{"name":"project_answer","handle":handle}}).to_string()),Ok(Intent::Read(c)) if c.handle==*handle)
+    );
+    assert!(
+        matches!(select(&json!({"intent":{"name":"project_status","handle":handle}}).to_string()),Ok(Intent::Status(c)) if c.handle==*handle)
+    );
+    assert!(matches!(
+        select(r#"{"intent":{"name":"clarify"}}"#),
+        Ok(Intent::Clarify)
+    ));
+    for malformed in [
+        "A project update.",
+        r#"{"intent":{"name":"clarify","message":"send"}}"#,
+        r#"{"intent":{"name":"clarify","name":"project_answer"}}"#,
+        r#"{"intent":{"name":"clarify"},"intent":{"name":"clarify"}}"#,
+        r#"{"intent":{"name":"project_status","handle":"missing"}}"#,
+        r#"{"intent":{"name":"inbox_unavailable"}}"#,
+        r#"{"intent":{"name":"clarify"},"approved":true}"#,
+    ] {
+        assert!(select(malformed).is_err());
+    }
+    for message in [
+        "".to_owned(),
+        " ".to_owned(),
+        "x".repeat(2049),
+        "é".repeat(1025),
+    ] {
+        assert!(
+            select(
+                &json!({"intent":{"name":"project_follow_up","handle":handle,"message":message}})
+                    .to_string()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn only_the_completed_selector_turn_can_supply_one_answer() -> Result<()> {
+    let message = |thread, turn, phase| {
+        json!({"method":"item/completed","params":{
+        "threadId":thread,"turnId":turn,"item":{"type":"agentMessage","phase":phase,"text":"picked"}}})
+    };
+    let done = |id, status| json!({"method":"turn/completed","params":{"threadId":"s","turn":{"id":id,"status":status}}});
+    let chosen = message("s", "t", "final_answer");
+    let mut state = SelectionTurn::default();
+    for e in [
+        message("old", "t", "final_answer"),
+        message("s", "old", "final_answer"),
+        message("s", "t", "commentary"),
+        chosen.clone(),
+        done("old", "completed"),
+    ] {
+        assert!(state.observe(&e, "s", "t")?.is_none());
+    }
+    assert_eq!(
+        state.observe(&done("t", "completed"), "s", "t")?.as_deref(),
+        Some("picked")
+    );
+    assert!(state.observe(&done("t", "completed"), "s", "t").is_err());
+    assert!(
+        state
+            .observe(
+                &json!({"method":"item/tool/call","params":{"threadId":"s"}}),
+                "s",
+                "t"
+            )
+            .is_err()
+    );
+    for event in [
+        chosen.clone(),
+        done("t", "failed"),
+        done("t", "interrupted"),
+    ] {
+        let mut pending = SelectionTurn::default();
+        assert!(pending.observe(&chosen, "s", "t")?.is_none());
+        assert!(pending.observe(&event, "s", "t").is_err());
+    }
+    Ok(())
 }
 
 fn verify_reply(text: &str, name: &str) -> Result<()> {
@@ -254,7 +409,12 @@ async fn a_missing_inbox_or_an_old_status_does_not_create_a_send_selection() -> 
     let (_dir, access) = fixture();
     let choices = access.list();
     let (ui, prompts) = async_channel::bounded(1);
-    let intent = choose("inbox_unavailable", &json!({}), &choices, None, false)?;
+    let intent = choose(
+        r#"{"intent":{"name":"inbox_unavailable"}}"#,
+        &choices,
+        None,
+        false,
+    )?;
     let (reply, card) = resolve(&access, &mut T3::default(), &ui, intent, None).await?;
     assert!(reply.contains("no assistant inbox") && card.is_none());
     let message = format!(

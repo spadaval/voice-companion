@@ -139,6 +139,21 @@ It does not start voice, open a browser, use an inbox or print excerpts.
 Check the content of that line yourself. A passing read cannot establish
 that a selected paragraph still represents the project's decision.
 
+## How a spoken request selects a project
+
+For each request, LoRA asks an ephemeral Codex turn to return one JSON
+selection. It supplies the current request, the approved names and opaque
+handles, and the handle on the open card if there is one. The selector
+doesn't receive source passages, repository addresses or inbox credentials.
+It has no project actions to call.
+
+An update or correction can select any name in the grant. Checking status
+requires a connected inbox. A follow-up proposal also requires an open
+card and can name only that card's project. A failed turn, ordinary prose,
+multiple answers or an invalid selection cannot start an action. Ask for
+the update again if the source card is missing. Check the displayed
+destination and outgoing message before choosing **Allow once**.
+
 ## Choose where to open sources
 
 Select a source on the pill to open the revision and line on GitHub. To open
