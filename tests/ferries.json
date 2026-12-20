@@ -1,0 +1,22 @@
+{
+  "blue": {
+    "name": "Blue Ferry",
+    "files": {
+      ".atelier/config.toml": "schema_version = 3\nslug = \"blue\"\nbase_branch = \"main\"\n",
+      ".atelier/missions/blue-ab12/mission.md": "---\nschema: atelier.mission\nschema_version: 3\nid: blue-ab12\ntitle: Check Blue Ferry before a public crossing\nstatus: done\nlabels: []\nlead: ferry-team\nplanners:\n- ferry-team\nready: null\ncreated_at: 2026-01-01T12:00:00.000Z\n---\n\n## Why\n\nThe crew needs a safe rehearsal before passengers come aboard.\n\n## Result\n\nThe Blue Ferry crew completed the pier rehearsal. Passenger service is still closed.\n\n## Unselected\n\nCANARY_UNSELECTED stays here.\n",
+      ".atelier/missions/blue-ab12/decisions.md": "# Blue Ferry\n\n## Decision\n\nKeep the east pier for the next drill.\n",
+      "docs/checks.md": "## Verification\n\nAll six docking checks passed.\n\n## Next\n\nVerify the radio before opening the pier.\n"
+    },
+    "commit": "ac31230d7847f7377538a04eec8e0c741b0fd17f"
+  },
+  "red": {
+    "name": "Red Ferry",
+    "files": {
+      ".atelier/config.toml": "schema_version = 3\nslug = \"red\"\nbase_branch = \"main\"\n",
+      ".atelier/missions/red-ab12/mission.md": "---\nschema: atelier.mission\nschema_version: 3\nid: red-ab12\ntitle: Check Red Ferry before a public crossing\nstatus: done\nlabels: []\nlead: ferry-team\nplanners:\n- ferry-team\nready: null\ncreated_at: 2026-01-01T12:00:00.000Z\n---\n\n## Why\n\nThe crew needs a safe rehearsal before passengers come aboard.\n\n## Result\n\nThe Red Ferry crew finished the indoor drill. The boat is still in storage.\n\n## Unselected\n\nCANARY_UNSELECTED stays here.\n",
+      ".atelier/missions/red-ab12/decisions.md": "# Red Ferry\n\n## Decision\n\nUse the west boathouse for equipment checks.\n",
+      "docs/checks.md": "## Verification\n\nAll three harness checks passed.\n\n## Next\n\nInspect the harness clips before launch.\n"
+    },
+    "commit": "eefeec073ecbc405c105225b179f371e6e0e59aa"
+  }
+}

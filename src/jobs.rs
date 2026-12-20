@@ -65,7 +65,7 @@ pub fn spec(name: &str, description: &str, fields: &[&str]) -> Value {
 
 pub struct Request {
     pub id: String,
-    text: String,
+    pub(crate) text: String,
 }
 
 impl Request {

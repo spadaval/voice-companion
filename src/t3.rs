@@ -28,7 +28,26 @@ pub struct T3 {
 #[cfg(test)]
 type Fixture = Box<dyn FnMut(&str, &Value) -> Result<Value> + Send>;
 
+#[derive(Debug)]
+pub struct NotApproved;
+impl std::fmt::Display for NotApproved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The project follow-up was not approved")
+    }
+}
+impl std::error::Error for NotApproved {}
+
 impl T3 {
+    // Tests inject a complete transport. Never inspect any configured inbox.
+    #[cfg(test)]
+    pub(crate) fn fictional(fixture: Fixture) -> Self {
+        Self {
+            inbox: Some("fiction-inbox".to_owned()),
+            fixture: Some(fixture),
+            ..Self::default()
+        }
+    }
+
     pub fn configured() -> Self {
         let inbox = std::env::var("COMPANION_T3_INBOX").ok().filter(|s| {
             !s.is_empty()
@@ -43,6 +62,81 @@ impl T3 {
 
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
+    }
+
+    pub fn has_inbox(&self) -> bool {
+        self.inbox.is_some()
+    }
+
+    // Native callers supply the canonical source and revision. Neither is a
+    // model tool argument, and this operation never changes thread selection.
+    pub async fn queue_project(
+        &mut self,
+        source: &str,
+        commit: &str,
+        message: &str,
+        ui: &Sender<Approval>,
+        validate: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<Value> {
+        let inbox = self.inbox.clone().context("No assistant inbox")?;
+        let marker = project_marker(source)?;
+        ensure!(
+            commit.len() == 40
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Invalid project revision"
+        );
+        let outgoing = format!("{message}\n\nAtelier revision: {commit}{marker}");
+        let details = format!("Queue in the LoRA inbox {inbox:?}\n\n{outgoing}");
+        let params = json!({"threadId":inbox,"mode":"queue","message":outgoing,
+            "clientRequestId":format!("lora-{}", uuid::Uuid::new_v4())});
+        confirm(ui, details).await.map_err(|_| NotApproved)?;
+        // Recheck the native grant and revision after approval, with no other
+        // await before dispatch. Lost replies never cause a resubmission.
+        validate
+            .await
+            .map_err(|_| anyhow::anyhow!("Project authorization or revision changed"))?;
+        let receipt = self
+            .call("t3_thread_send", params)
+            .await
+            .map_err(|_| anyhow::anyhow!("Project handoff unconfirmed"))?;
+        ensure!(receipt["threadId"] == inbox, "Wrong inbox receipt");
+        let delivery = receipt["delivery"].as_str().unwrap_or_default();
+        ensure!(
+            field(&receipt, "runId").is_ok() && matches!(delivery, "queued" | "started"),
+            "Unconfirmed handoff"
+        );
+        Ok(json!({"accepted":true,"delivery":delivery}))
+    }
+
+    pub async fn project_status(&mut self, source: &str) -> Result<Value> {
+        let inbox = self.inbox.clone().context("No assistant inbox")?;
+        let marker = project_marker(source)?;
+        let status = self
+            .inbox_status_marker(&inbox, &marker)
+            .await
+            .map_err(|_| anyhow::anyhow!("Project status unavailable"))?;
+        // Inbox IDs and arbitrary server strings must not reach the caller.
+        Ok(match status["match"].as_str() {
+            Some("multiple") => json!({"match":"multiple"}),
+            Some("recent")
+                if matches!(
+                    status["status"].as_str(),
+                    Some(
+                        "running"
+                            | "waiting"
+                            | "completed"
+                            | "failed"
+                            | "cancelled"
+                            | "interrupted"
+                    )
+                ) =>
+            {
+                json!({"match":"recent","status":status["status"]})
+            }
+            _ => json!({"match":"unknown"}),
+        })
     }
 
     fn discovered_title(&self, id: &str) -> Result<&String> {
@@ -318,6 +412,14 @@ impl T3 {
     }
 
     async fn inbox_status(&mut self, inbox: &str, source: &str) -> Result<Value> {
+        self.inbox_status_marker(
+            inbox,
+            &format!("\n\nLoRA follow-up for T3 thread: {source}"),
+        )
+        .await
+    }
+
+    async fn inbox_status_marker(&mut self, inbox: &str, marker: &str) -> Result<Value> {
         // T3 caps responses by bytes. One read can contain far fewer than
         // the requested 50 messages. Page toward older items until the
         // window is complete. The first page supplies the run statuses.
@@ -353,7 +455,7 @@ impl T3 {
                 break;
             }
         }
-        let status = follow_up_status(&items, &runs, inbox, source);
+        let status = follow_up_status_marker(&items, &runs, inbox, marker);
         // The oldest visible input may be a steer for a prompt just
         // outside this window. Do not attribute that run to the steer.
         if let Some(edge) = cursor
@@ -420,9 +522,34 @@ impl T3 {
     }
 }
 
+fn project_marker(source: &str) -> Result<String> {
+    // The native caller owns canonicalization. Enforce the framing invariant
+    // here so text can never append another project or thread association.
+    ensure!(
+        source.starts_with("atelier://")
+            && source.ends_with("/mission.md")
+            && source.is_ascii()
+            && !source
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+        "Invalid project source"
+    );
+    Ok(format!("\n\nLoRA follow-up for Atelier mission: {source}"))
+}
+
+#[cfg(test)]
+fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) -> Value {
+    follow_up_status_marker(
+        items,
+        runs,
+        inbox,
+        &format!("\n\nLoRA follow-up for T3 thread: {source}"),
+    )
+}
+
 // MCP sends are user_message items created by an agent. Only local
 // incoming prompts can identify a follow-up. The text is never authority.
-fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) -> Value {
+fn follow_up_status_marker(items: &[Value], runs: &Value, inbox: &str, marker: &str) -> Value {
     let unknown = json!({"match":"unknown"});
     let Some(runs) = runs.as_array() else {
         return unknown;
@@ -437,7 +564,6 @@ fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) ->
     }) {
         return unknown;
     }
-    let marker = format!("\n\nLoRA follow-up for T3 thread: {source}");
     let mut matched = None;
     for item in items.iter().filter(|item| {
         item["type"] == "user_message"
@@ -453,7 +579,7 @@ fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) ->
         if item["textTruncated"] != false {
             return unknown;
         }
-        if text.ends_with(&marker) && matched.replace(item).is_some() {
+        if text.ends_with(marker) && matched.replace(item).is_some() {
             return json!({"match":"multiple","action":"Check the original inbox in T3."});
         }
     }
@@ -495,9 +621,15 @@ fn only_the_target_run_can_supply_a_result() {
 #[cfg(test)]
 mod inbox_tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     type Queue = Arc<Mutex<Vec<Value>>>;
+    const PROJECT: &str = "atelier://radio/.atelier/missions/20261219-voice/mission.md";
+    const OTHER_PROJECT: &str = "atelier://other/.atelier/missions/20261219-voice/mission.md";
+    const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn client(queue: Queue) -> T3 {
         T3 {
@@ -556,6 +688,333 @@ mod inbox_tests {
         json!({"type":"user_message","visibility":"local","sourceThreadId":"assistant-inbox",
             "createdBy":"agent","creationSource":"mcp","runId":run,"position":position,
             "textTruncated":false,"text":message})
+    }
+
+    #[tokio::test]
+    async fn project_handoff_survives_a_session_without_replaying_or_selecting_threads()
+    -> Result<()> {
+        let queue = Queue::default();
+        let mut first = client(queue.clone());
+        first.selected = Some("current".into());
+        assert!(first.has_inbox());
+        let (ui, prompts) = async_channel::unbounded();
+        // Model text may quote another marker, but only the native final
+        // marker supplies the association, in both directions.
+        let message = format!(
+            "Repeat at 5 C.{}\n\nLoRA follow-up for T3 thread: current",
+            project_marker(OTHER_PROJECT)?
+        );
+        let approved = Arc::new(AtomicUsize::new(0));
+        let validated = Arc::new(AtomicUsize::new(0));
+        let (result, _) = tokio::join!(
+            first.queue_project(PROJECT, REVISION, &message, &ui, async {
+                assert_eq!(approved.load(Ordering::SeqCst), 1);
+                assert!(queue.lock().unwrap().is_empty());
+                validated.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            async {
+                let prompt = prompts.recv().await.unwrap();
+                assert_eq!(validated.load(Ordering::SeqCst), 0);
+                assert!(queue.lock().unwrap().is_empty());
+                assert!(
+                    prompt
+                        .details
+                        .starts_with("Queue in the LoRA inbox \"assistant-inbox\"\n\n")
+                );
+                // The shared approval UI wraps long tokens; every character
+                // of the revision, source and outgoing text remains visible.
+                let visible = prompt.details.replace('\n', "");
+                let outgoing = format!(
+                    "{message}\n\nAtelier revision: {REVISION}{}",
+                    project_marker(PROJECT).unwrap()
+                );
+                assert!(visible.ends_with(&outgoing.replace('\n', "")));
+                approved.store(1, Ordering::SeqCst);
+                prompt.answer.send(true).await.unwrap();
+            }
+        );
+        assert_eq!(result?, json!({"accepted":true,"delivery":"queued"}));
+        assert_eq!(validated.load(Ordering::SeqCst), 1);
+        assert_eq!(first.selected(), Some("current"));
+        assert!(first.follow.is_none());
+        drop(first);
+
+        let mut second = client(queue.clone());
+        assert!(second.selected().is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                second.project_status(PROJECT).await?,
+                json!({"match":"recent","status":"completed"})
+            );
+        }
+        assert_eq!(
+            second.project_status(OTHER_PROJECT).await?,
+            json!({"match":"unknown"})
+        );
+        second.invoke("t3_threads", &json!({}), &ui).await?;
+        second
+            .invoke("t3_select", &json!({"threadId":"current"}), &ui)
+            .await?;
+        assert_eq!(
+            second
+                .invoke("t3_inbox_status", &json!({"threadId":"current"}), &ui)
+                .await?,
+            json!({"match":"unknown"})
+        );
+        assert!(prompts.is_empty());
+        let records = queue.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["threadId"], "assistant-inbox");
+        assert_eq!(records[0]["mode"], "queue");
+        assert_eq!(
+            records[0]["message"],
+            format!(
+                "{message}\n\nAtelier revision: {REVISION}{}",
+                project_marker(PROJECT)?
+            )
+        );
+        assert_eq!(records[0].as_object().unwrap().len(), 4);
+        assert!(
+            records[0]["clientRequestId"]
+                .as_str()
+                .unwrap()
+                .starts_with("lora-")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_denial_correction_and_failed_revalidation_never_send() -> Result<()> {
+        let queue = Queue::default();
+        let mut t3 = client(queue.clone());
+        let (ui, prompts) = async_channel::unbounded();
+        let checked = AtomicUsize::new(0);
+        let validate = || async {
+            checked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let stale = {
+            let pending = t3.queue_project(PROJECT, REVISION, "Original request", &ui, validate());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("sent before approval"),
+                prompt = prompts.recv() => prompt?,
+            }
+        };
+        assert!(stale.answer.try_send(true).is_err());
+        for deny in [true, false] {
+            let (result, _) = tokio::join!(
+                t3.queue_project(
+                    OTHER_PROJECT,
+                    REVISION,
+                    "Corrected request",
+                    &ui,
+                    validate()
+                ),
+                async {
+                    let prompt = prompts.recv().await.unwrap();
+                    if deny {
+                        prompt.answer.send(false).await.unwrap();
+                    }
+                    // Dropping the unanswered prompt also refuses the send.
+                }
+            );
+            assert!(result.is_err());
+        }
+        assert_eq!(checked.load(Ordering::SeqCst), 0);
+        let (result, _) = tokio::join!(
+            t3.queue_project(PROJECT, REVISION, "New request", &ui, async {
+                checked.fetch_add(1, Ordering::SeqCst);
+                bail!("private grant/revision detail")
+            }),
+            async {
+                prompts
+                    .recv()
+                    .await
+                    .unwrap()
+                    .answer
+                    .send(true)
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Project authorization or revision changed"
+        );
+        assert_eq!(checked.load(Ordering::SeqCst), 1);
+        // Losing the call during asynchronous grant revalidation cannot send.
+        let (entered, waiting) = async_channel::bounded(1);
+        {
+            let pending = t3.queue_project(PROJECT, REVISION, "Pending grant", &ui, async {
+                entered.send(()).await?;
+                std::future::pending::<Result<()>>().await
+            });
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("sent without revalidation"),
+                _ = async {
+                    prompts.recv().await.unwrap().answer.send(true).await.unwrap();
+                    waiting.recv().await.unwrap();
+                } => {}
+            }
+        }
+        assert!(queue.lock().unwrap().is_empty() && prompts.is_empty());
+        drop(prompts);
+        assert!(
+            t3.queue_project(PROJECT, REVISION, "UI lost", &ui, validate())
+                .await
+                .is_err()
+        );
+        assert_eq!(checked.load(Ordering::SeqCst), 1);
+        let mut absent = T3::default();
+        assert!(!absent.has_inbox());
+        assert!(
+            absent
+                .queue_project(PROJECT, REVISION, "No inbox", &ui, validate())
+                .await
+                .is_err()
+        );
+        assert!(absent.project_status(PROJECT).await.is_err());
+        assert_eq!(checked.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_project_reply_is_not_retried_and_status_has_no_ids() -> Result<()> {
+        let queue = Queue::default();
+        let mut t3 = client(queue.clone());
+        t3.fixture = Some(Box::new({
+            let queue = queue.clone();
+            move |name, args| {
+                assert_eq!(name, "t3_thread_send");
+                queue.lock().unwrap().push(args.clone());
+                bail!("private inbox reply and path")
+            }
+        }));
+        let (ui, prompts) = async_channel::unbounded();
+        let (result, _) = tokio::join!(
+            t3.queue_project(PROJECT, REVISION, "Requested update", &ui, async { Ok(()) }),
+            async {
+                prompts
+                    .recv()
+                    .await
+                    .unwrap()
+                    .answer
+                    .send(true)
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Project handoff unconfirmed"
+        );
+        drop(t3);
+        let mut second = client(queue.clone());
+        assert_eq!(
+            second.project_status(PROJECT).await?,
+            json!({"match":"recent","status":"completed"})
+        );
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        assert!(prompts.is_empty() && second.follow.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_status_preserves_conservative_matching_and_filters_server_text() -> Result<()>
+    {
+        let item = incoming(
+            Some(json!(format!(
+                "Requested update{}",
+                project_marker(PROJECT)?
+            ))),
+            "x",
+            2,
+        );
+        let runs = json!([{"runId":"x","status":"completed","startedAt":"2026-12-19T10:00:00Z"}]);
+        let mut cases = vec![
+            (vec![item.clone()], runs.clone(), None, "recent"),
+            (
+                vec![item.clone(), item.clone()],
+                runs.clone(),
+                None,
+                "multiple",
+            ),
+            (
+                vec![
+                    item.clone(),
+                    json!({"type":"user_message","runId":"x","text":"steer"}),
+                ],
+                runs.clone(),
+                None,
+                "unknown",
+            ),
+        ];
+        for (key, value) in [
+            (
+                "text",
+                json!(format!("Other{}", project_marker(OTHER_PROJECT)?)),
+            ),
+            (
+                "text",
+                json!(format!(
+                    "Quoted project{}\n\nLoRA follow-up for T3 thread: current",
+                    project_marker(PROJECT)?
+                )),
+            ),
+            ("textTruncated", json!(true)),
+            ("visibility", json!("inherited")),
+            ("sourceThreadId", json!("other-inbox")),
+            ("createdBy", json!("user")),
+            ("creationSource", json!("ui")),
+            ("senderThreadId", json!("other-thread")),
+        ] {
+            let mut changed = item.clone();
+            changed[key] = value;
+            cases.push((vec![changed], runs.clone(), None, "unknown"));
+        }
+        for state in [
+            "queued",
+            "preparing",
+            "starting",
+            "rolled_back",
+            "private status text",
+        ] {
+            let mut changed = runs.clone();
+            changed[0]["status"] = json!(state);
+            cases.push((vec![item.clone()], changed, None, "unknown"));
+        }
+        let mut hidden = runs.clone();
+        hidden[0]["startedAt"] = Value::Null;
+        cases.push((vec![item.clone()], hidden, None, "unknown"));
+        let mut edge = vec![item];
+        edge.extend((3..52).map(|p| json!({"type":"assistant_message","position":p,"runId":"z"})));
+        cases.push((edge, runs, Some(2u64), "unknown"));
+        for (items, runs, earlier, expected) in cases {
+            let mut t3 = T3 {
+                inbox: Some("assistant-inbox".into()),
+                fixture: Some(Box::new(move |name, args| {
+                    assert_eq!(name, "t3_thread_read");
+                    assert_eq!(args["threadId"], "assistant-inbox");
+                    Ok(
+                        json!({"thread":{"threadId":"assistant-inbox"},"items":items,"recentRuns":runs,"earlierPosition":earlier}),
+                    )
+                })),
+                ..T3::default()
+            };
+            let result = t3.project_status(PROJECT).await?;
+            let expected = if expected == "recent" {
+                json!({"match":"recent","status":"completed"})
+            } else {
+                json!({"match":expected})
+            };
+            assert_eq!(result, expected);
+        }
+        Ok(())
     }
 
     #[tokio::test]

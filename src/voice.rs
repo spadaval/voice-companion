@@ -42,6 +42,7 @@ impl Default for Controls {
 #[derive(Clone, Copy)]
 pub enum Action {
     Start,
+    StartProject,
     End,
     Interrupt,
     Resume,
@@ -52,6 +53,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub phase: Phase,
+    pub project: bool,
     pub controls: Controls,
     pub error: Option<&'static str>,
 }
@@ -59,6 +61,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             phase: Phase::Ready,
+            project: false,
             controls: Controls::default(),
             error: None,
         }
@@ -90,7 +93,10 @@ impl State {
     }
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Start | Action::Reset => {
+            Action::Start | Action::StartProject | Action::Reset => {
+                if !matches!(action, Action::Reset) {
+                    self.project = matches!(action, Action::StartProject);
+                }
                 self.phase = Phase::Connecting;
                 self.error = None;
             }
@@ -116,7 +122,12 @@ impl State {
 
 // There is only one media owner. A reset drops the old connection (and all
 // of its event receivers) before setting up a new one.
-pub async fn run(actions: Receiver<Action>, states: Sender<State>, ui: Sender<Approval>) {
+pub async fn run(
+    actions: Receiver<Action>,
+    states: Sender<State>,
+    ui: Sender<Approval>,
+    sources: Sender<crate::project_call::Sources>,
+) {
     let mut state = State::default();
     loop {
         if !state.active() {
@@ -129,7 +140,7 @@ pub async fn run(actions: Receiver<Action>, states: Sender<State>, ui: Sender<Ap
             }
             continue;
         }
-        let result = call(&actions, &states, &mut state, ui.clone()).await;
+        let result = call(&actions, &states, &mut state, ui.clone(), sources.clone()).await;
         match result {
             Ok(Some(action)) => state.apply(action),
             Ok(None) => return,
@@ -162,6 +173,8 @@ fn reason(error: &anyhow::Error) -> &'static str {
         "Invalid audio device",
         "Setup timed out",
         "Voice disconnected",
+        "Check project access",
+        "Project access changed",
         "Live session closed",
         "Track control failed",
         "Mic stop failed",
@@ -221,6 +234,73 @@ impl Drop for Call {
     }
 }
 
+// The device-free test uses the same event handling and negotiation as a call.
+fn peer(
+    f: &PeerConnectionFactory,
+    track: &RtcAudioTrack,
+) -> Result<(PeerConnection, DataChannel, Receiver<Event>)> {
+    let pc = f.create_peer_connection(Default::default())?;
+    pc.add_track(track.clone().into(), &["companion"])?;
+    let channel = pc.create_data_channel("oai-events", Default::default())?;
+    let (tx, events) = async_channel::unbounded();
+    let data = tx.clone();
+    channel.on_message(Some(Box::new(move |msg| {
+        if let Ok(v) = serde_json::from_slice(msg.data) {
+            let _ = data.try_send(Event::Live(v));
+        }
+    })));
+    let status = tx.clone();
+    channel.on_state_change(Some(Box::new(move |s| {
+        let event = match s {
+            DataChannelState::Open => Event::Open,
+            DataChannelState::Closed => Event::Closed,
+            _ => return,
+        };
+        let _ = status.try_send(event);
+    })));
+    pc.on_connection_state_change(Some(Box::new(move |s| {
+        if matches!(
+            s,
+            PeerConnectionState::Failed
+                | PeerConnectionState::Closed
+                | PeerConnectionState::Disconnected
+        ) {
+            let _ = tx.try_send(Event::Closed);
+        }
+    })));
+
+    Ok((pc, channel, events))
+}
+async fn negotiate(
+    pc: &PeerConnection,
+    rpc: Server,
+    projects: Option<Vec<String>>,
+    verify_silent: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let offer = pc
+        .create_offer(OfferOptions {
+            offer_to_receive_audio: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let sdp = offer.to_string();
+    ensure!(
+        sdp.contains("a=sendrecv") && sdp.contains("opus/48000"),
+        "Voice not negotiated"
+    );
+    pc.set_local_description(offer).await?;
+    let answer = rpc.answer(sdp, projects).await?;
+    ensure!(
+        answer.contains("a=sendrecv") && answer.contains("opus/48000"),
+        "Voice not negotiated"
+    );
+    verify_silent()?;
+    pc.set_remote_description(SessionDescription::parse(&answer, SdpType::Answer)?)
+        .await?;
+
+    Ok(())
+}
+
 impl Call {
     fn controls(&self, c: Controls) -> Result<()> {
         self.track.set_enabled(c.mic);
@@ -255,7 +335,7 @@ impl Call {
         Ok(())
     }
 
-    async fn open() -> Result<Self> {
+    async fn open(projects: Option<Vec<String>>) -> Result<Self> {
         let f = PeerConnectionFactory::default();
         ensure!(f.acquire_platform_adm(), "Audio unavailable");
         let audio = Audio(f);
@@ -275,37 +355,9 @@ impl Call {
             "No speaker"
         );
         let rpc = Server::open().await?;
-        let pc = f.create_peer_connection(Default::default())?;
         let track = f.create_device_audio_track("microphone");
         track.set_enabled(false);
-        pc.add_track(track.clone().into(), &["companion"])?;
-        let channel = pc.create_data_channel("oai-events", Default::default())?;
-        let (tx, events) = async_channel::unbounded();
-        let data = tx.clone();
-        channel.on_message(Some(Box::new(move |msg| {
-            if let Ok(v) = serde_json::from_slice(msg.data) {
-                let _ = data.try_send(Event::Live(v));
-            }
-        })));
-        let status = tx.clone();
-        channel.on_state_change(Some(Box::new(move |s| {
-            let event = match s {
-                DataChannelState::Open => Event::Open,
-                DataChannelState::Closed => Event::Closed,
-                _ => return,
-            };
-            let _ = status.try_send(event);
-        })));
-        pc.on_connection_state_change(Some(Box::new(move |s| {
-            if matches!(
-                s,
-                PeerConnectionState::Failed
-                    | PeerConnectionState::Closed
-                    | PeerConnectionState::Disconnected
-            ) {
-                let _ = tx.try_send(Event::Closed);
-            }
-        })));
+        let (pc, channel, events) = peer(f, &track)?;
         let call = Self {
             pc,
             channel,
@@ -314,28 +366,7 @@ impl Call {
             events,
         };
         call.verify_silent()?;
-        let offer = call
-            .pc
-            .create_offer(OfferOptions {
-                offer_to_receive_audio: Some(true),
-                ..Default::default()
-            })
-            .await?;
-        let sdp = offer.to_string();
-        ensure!(
-            sdp.contains("a=sendrecv") && sdp.contains("opus/48000"),
-            "Voice not negotiated"
-        );
-        call.pc.set_local_description(offer).await?;
-        let answer = rpc.answer(sdp).await?;
-        ensure!(
-            answer.contains("a=sendrecv") && answer.contains("opus/48000"),
-            "Voice not negotiated"
-        );
-        call.verify_silent()?;
-        call.pc
-            .set_remote_description(SessionDescription::parse(&answer, SdpType::Answer)?)
-            .await?;
+        negotiate(&call.pc, rpc, projects, || call.verify_silent()).await?;
         loop {
             match call.events.recv().await? {
                 Event::Open => break,
@@ -436,8 +467,29 @@ async fn call(
     states: &Sender<State>,
     state: &mut State,
     ui: Sender<Approval>,
+    sources: Sender<crate::project_call::Sources>,
 ) -> Result<Option<Action>> {
-    let connecting = time::timeout(Duration::from_secs(25), Call::open());
+    // A malformed grant must not fall through to general voice tools.
+    let projects = if state.project {
+        Some((
+            crate::project::Projects::from_env()
+                .ok()
+                .flatten()
+                .filter(|projects| !projects.list().is_empty())
+                .context("Check project access")?,
+            crate::project_call::Viewer::configured().context("Check project access")?,
+        ))
+    } else {
+        None
+    };
+    let vocabulary = projects.as_ref().map(|(access, _)| {
+        access
+            .list()
+            .into_iter()
+            .map(|choice| choice.name)
+            .collect()
+    });
+    let connecting = time::timeout(Duration::from_secs(25), Call::open(vocabulary));
     tokio::pin!(connecting);
     let call = loop {
         tokio::select! {
@@ -449,7 +501,7 @@ async fn call(
                     state.apply(a);
                     states.send(*state).await?;
                 }
-                Some(Action::Start | Action::Interrupt | Action::Resume | Action::Reset) => continue,
+                Some(Action::Start | Action::StartProject | Action::Interrupt | Action::Resume | Action::Reset) => continue,
             },
             result = &mut connecting => break result.context("Setup timed out")??,
         }
@@ -460,7 +512,17 @@ async fn call(
     let mut seen = HashSet::new();
     let (submit, inbox) = async_channel::unbounded();
     let (replies, results) = async_channel::unbounded();
-    let worker = jobs::run(inbox, replies, ui);
+    let worker = async move {
+        match projects {
+            Some((access, viewer)) => {
+                crate::project_call::run(access, viewer, inbox, replies, ui, sources).await
+            }
+            None => {
+                jobs::run(inbox, replies, ui).await;
+                Ok(())
+            }
+        }
+    };
     tokio::pin!(worker);
     let mut current = None;
     let mut quiet = Instant::now();
@@ -483,7 +545,7 @@ async fn call(
                     states.send(*state).await?;
                     continue;
                 }
-                Some(Action::Start) => continue,
+                Some(Action::Start | Action::StartProject) => continue,
                 other => return Ok(other),
             },
             event = call.events.recv() => match event? {
@@ -514,7 +576,7 @@ async fn call(
                         .context("Voice disconnected")?;
                 }
             }
-            _ = &mut worker => bail!("Worker closed"),
+            result = &mut worker => { result?; bail!("Worker closed") },
             _ = time::sleep_until(quiet), if matches!(state.phase, Phase::Speaking | Phase::Hearing) => {
                 state.phase = Phase::Listening;
             }
@@ -549,9 +611,15 @@ mod tests {
             ..State::default()
         };
         assert!(matches!(
-            call(&rx, &states, &mut state, async_channel::unbounded().0)
-                .await
-                .unwrap(),
+            call(
+                &rx,
+                &states,
+                &mut state,
+                async_channel::unbounded().0,
+                async_channel::unbounded().0
+            )
+            .await
+            .unwrap(),
             Some(Action::End)
         ));
         assert!(!updates.try_recv().unwrap().controls.mic);
@@ -656,3 +724,6 @@ mod tests {
         assert_eq!(state.phase, Phase::Connecting);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod synthetic;

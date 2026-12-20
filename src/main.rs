@@ -1,11 +1,14 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 mod browser;
 mod codex;
 mod jobs;
 mod privacy;
+mod project;
+mod project_call;
 mod t3;
 mod voice;
 use gpui::{prelude::*, *};
+use std::sync::Arc;
 use voice::{Action, Phase, State};
 
 const MINT: u32 = 0x8ff2cd;
@@ -13,9 +16,19 @@ const CORAL: u32 = 0xff8d81;
 const INK: u32 = 0x14191e;
 struct Pill {
     approval: Option<jobs::Approval>,
+    sources: Option<SourceCard>,
+    source_error: bool,
+    projects: bool,
     state: State,
     send: async_channel::Sender<Action>,
     hint: Option<&'static str>,
+}
+
+struct SourceCard {
+    id: Arc<()>,
+    sources: project_call::Sources,
+    pending: bool,
+    status: Option<&'static str>,
 }
 
 fn icon(path: &'static str, color: u32) -> Svg {
@@ -64,27 +77,214 @@ impl Pill {
                 }
                 cx.notify()
             }))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.hint = None;
                 if let Some(action) = action {
-                    this.dispatch(action, cx);
+                    this.dispatch(action, window, cx);
                 } else {
                     cx.quit();
                 }
             }))
             .child(icon(path, color))
     }
-    fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.send.try_send(action).is_err() {
+    fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Start | Action::StartProject) && self.state.active() {
+            return;
+        }
+        if matches!(action, Action::StartProject) && !self.projects {
+            return;
+        }
+        let dispatched = self.send.try_send(action);
+        if matches!(
+            action,
+            Action::Start | Action::StartProject | Action::Reset | Action::End
+        ) {
+            self.clear_sources();
+            self.source_error = false;
+            if let Some(prompt) = self.approval.take() {
+                prompt.answer.close();
+            }
+            self.state.phase = if matches!(action, Action::End) {
+                Phase::Ready
+            } else {
+                Phase::Connecting
+            };
+        }
+        if dispatched.is_err() {
             self.state.phase = Phase::Failed;
             self.state.error = Some("Voice worker stopped");
+            self.clear_sources();
+            if let Some(prompt) = self.approval.take() {
+                prompt.answer.close();
+            }
+        }
+        self.resize(window);
+        cx.notify();
+    }
+
+    fn clear_sources(&mut self) {
+        if let Some(card) = self.sources.take() {
+            card.sources.open.close();
+            card.sources.opened.close();
+        }
+    }
+
+    fn sources_live(&self) -> bool {
+        self.state.project
+            && self.state.connected()
+            && self.approval.is_none()
+            && self.sources.as_ref().is_some_and(|card| {
+                !card.sources.open.is_closed() && !card.sources.opened.is_closed()
+            })
+    }
+
+    fn resize(&self, window: &mut Window) {
+        let width = if self.projects && !self.state.active() {
+            584.
+        } else {
+            410.
+        };
+        let height = if self.approval.is_some() {
+            350.
+        } else if self.sources_live() {
+            320.
+        } else {
+            58.
+        };
+        let bounds = size(px(width), px(height));
+        if window.bounds().size != bounds {
+            window.resize(bounds);
+        }
+    }
+
+    fn open_source(
+        &mut self,
+        id: &Arc<()>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sources_live() {
+            self.clear_sources();
+            self.resize(window);
+            cx.notify();
+            return;
+        }
+        let card = self.sources.as_mut().unwrap();
+        if !Arc::ptr_eq(&card.id, id) || card.pending || index >= card.sources.entries.len() {
+            return;
+        }
+        if card.sources.open.try_send(index).is_err() {
+            self.clear_sources();
+            self.resize(window);
+        } else {
+            card.pending = true;
+            card.status = Some("Checking source…");
+            self.source_error = false;
         }
         cx.notify();
+    }
+
+    fn show_sources(
+        &mut self,
+        sources: project_call::Sources,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|prompt| prompt.answer.is_closed())
+        {
+            self.approval = None;
+        }
+        if !self.state.project
+            || !self.state.connected()
+            || self.approval.is_some()
+            || sources.open.is_closed()
+            || sources.opened.is_closed()
+        {
+            sources.open.close();
+            sources.opened.close();
+            return;
+        }
+        self.clear_sources();
+        let id = Arc::new(());
+        let open = sources.open.clone();
+        let opened = sources.opened.clone();
+        self.sources = Some(SourceCard {
+            id: id.clone(),
+            sources,
+            pending: false,
+            status: None,
+        });
+        self.source_error = false;
+        self.resize(window);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let response = {
+                    let closed = open.closed();
+                    let response = opened.recv();
+                    futures_util::pin_mut!(closed, response);
+                    match futures_util::future::select(closed, response).await {
+                        futures_util::future::Either::Left(_) => opened.try_recv().ok(),
+                        futures_util::future::Either::Right((result, _)) => result.ok(),
+                    }
+                };
+                let keep = this.update_in(cx, |pill, window, cx| {
+                    // An older answer cannot open a URL or clear its replacement.
+                    if !pill
+                        .sources
+                        .as_ref()
+                        .is_some_and(|card| Arc::ptr_eq(&card.id, &id))
+                    {
+                        return false;
+                    }
+                    if response.is_none() || !pill.sources_live() {
+                        let failed = matches!(response, Some(Err(())))
+                            && pill.sources.as_ref().is_some_and(|card| card.pending);
+                        pill.clear_sources();
+                        pill.source_error |= failed;
+                        pill.resize(window);
+                        cx.notify();
+                        return false;
+                    }
+                    let card = pill.sources.as_mut().unwrap();
+                    if card.pending {
+                        card.pending = false;
+                        match response {
+                            Some(Ok(url)) => {
+                                card.status = None;
+                                pill.source_error = false;
+                                cx.open_url(&url);
+                            }
+                            Some(Err(())) => {
+                                card.status = Some("Source unavailable · Try again");
+                                pill.source_error = true;
+                            }
+                            None => unreachable!(),
+                        }
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    open.close();
+                    opened.close();
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 }
 
 impl Render for Pill {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sources.is_some() && !self.sources_live() {
+            self.resize(window);
+        }
         if !window.is_window_hovered() {
             self.hint = None;
         }
@@ -95,16 +295,20 @@ impl Render for Pill {
             Phase::Ready => (
                 "LoRA",
                 if speaker {
-                    "Mic off · Audio to OpenAI"
+                    "Audio to OpenAI · Mic off"
                 } else {
-                    "Muted · Audio to OpenAI"
+                    "Audio to OpenAI · Muted"
                 },
                 MINT,
             ),
             Phase::Connecting => ("Connecting…", "Starting Live", 0xf6cd84),
             Phase::Failed => (
-                "Voice unavailable",
-                state.error.unwrap_or("Try again"),
+                state.error.unwrap_or("Voice unavailable"),
+                if state.project {
+                    "Retry with Projects voice"
+                } else {
+                    "Audio to OpenAI · Retry"
+                },
                 CORAL,
             ),
             Phase::LocalStopOnly => (
@@ -140,6 +344,8 @@ impl Render for Pill {
         };
         let subtitle = if self.approval.is_some() {
             "Review below"
+        } else if self.source_error && state.connected() {
+            "Source unavailable · Ask again"
         } else {
             subtitle
         };
@@ -190,6 +396,7 @@ impl Render for Pill {
                     .overflow_hidden()
                     .child(
                         div()
+                            .truncate()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -202,11 +409,15 @@ impl Render for Pill {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(rgb(if self.hint.is_some() { MINT } else { 0xb0bcc6 }))
-                            .child(self.hint.unwrap_or(subtitle)),
+                            .child(if state.active() {
+                                self.hint.unwrap_or(subtitle)
+                            } else {
+                                subtitle
+                            }),
                     ),
             );
-        let buttons = div().flex().gap(px(6.)).items_center();
-        let buttons = if state.connected() {
+        let buttons = div().flex().flex_none().gap(px(6.)).items_center();
+        let mut buttons = if state.connected() {
             buttons
                 .child(self.button(
                     cx,
@@ -236,38 +447,64 @@ impl Render for Pill {
         } else if state.active() {
             buttons.child(self.button(cx, "Cancel call", X, Some(Action::End), CORAL))
         } else {
-            buttons
-                .child(
+            buttons.child(
+                div()
+                    .id("start")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .px(px(13.))
+                    .h(px(36.))
+                    .rounded_full()
+                    .bg(rgb(MINT))
+                    .hover(|s| s.bg(rgb(0xb3ffde)))
+                    .text_color(rgb(INK))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.hint = None;
+                        this.dispatch(Action::Start, window, cx)
+                    }))
+                    .child(icon(if mic { MIC } else { MUTED }, INK))
+                    .child(if state.phase == Phase::Failed && !state.project {
+                        "Retry"
+                    } else if !mic {
+                        "Start muted"
+                    } else {
+                        "Start voice"
+                    }),
+            )
+        };
+        if !state.active() {
+            if self.projects {
+                buttons = buttons.child(
                     div()
-                        .id("start")
+                        .id("start-project-voice")
                         .flex()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
-                        .px(px(13.))
+                        .px(px(10.))
                         .h(px(36.))
                         .rounded_full()
-                        .bg(rgb(MINT))
-                        .hover(|s| s.bg(rgb(0xb3ffde)))
-                        .text_color(rgb(INK))
+                        .bg(rgb(0x252c33))
+                        .hover(|s| s.bg(rgb(0x414952)))
+                        .text_color(rgb(0xf4f6fb))
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.hint = None;
-                            this.dispatch(Action::Start, cx)
+                            this.dispatch(Action::StartProject, window, cx)
                         }))
-                        .child(icon(if mic { MIC } else { MUTED }, INK))
-                        .child(if state.phase == Phase::Failed {
-                            "Retry"
-                        } else if !mic {
-                            "Start muted"
-                        } else {
-                            "Start voice"
-                        }),
-                )
-                .child(self.button(cx, "Quit", X, None, 0xc7cfd6))
-        };
+                        .child(icon(if mic { MIC } else { MUTED }, MINT))
+                        .child("Projects voice"),
+                );
+            }
+            buttons = buttons.child(self.button(cx, "Quit", X, None, 0xc7cfd6));
+        }
         let bar = div()
             .w_full()
             .h(px(58.))
@@ -329,6 +566,84 @@ impl Render for Pill {
                             .child(decision("Allow once", true)),
                     ),
             );
+        } else if let Some(card) = self.sources.as_ref().filter(|_| self.sources_live()) {
+            let revision = card
+                .sources
+                .entries
+                .first()
+                .map(|entry| entry.commit.chars().take(8).collect::<String>())
+                .unwrap_or_default();
+            layout = layout.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded_xl()
+                    .bg(rgb(INK))
+                    .p_3()
+                    .gap_2()
+                    .text_color(rgb(0xf4f6fb))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} · {}", card.sources.name, revision)),
+                    )
+                    .child(
+                        div()
+                            .id("project-sources")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(card.sources.entries.iter().enumerate().map(
+                                |(index, entry)| {
+                                    let id = card.id.clone();
+                                    let label = match entry.kind.as_str() {
+                                        "standing" => "Standing",
+                                        "decision" => "Decision",
+                                        "evidence" => "Evidence",
+                                        "next" => "Next step",
+                                        _ => "Source",
+                                    };
+                                    div()
+                                        .id(("project-source", index))
+                                        .flex_none()
+                                        .rounded_md()
+                                        .px_2()
+                                        .py_1()
+                                        .bg(rgb(0x252c33))
+                                        .text_color(rgb(if card.pending { 0xb0bcc6 } else { MINT }))
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                                        .child(
+                                            div()
+                                                .id(("project-source-path", index))
+                                                .overflow_x_scroll()
+                                                .whitespace_nowrap()
+                                                .text_color(rgb(0xb0bcc6))
+                                                .child(format!("{}:{}", entry.path, entry.line)),
+                                        )
+                                        .when(!card.pending, |row| {
+                                            row.cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x414952)))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_source(&id, index, window, cx);
+                                                    },
+                                                ))
+                                        })
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0xb0bcc6))
+                            .child(card.status.unwrap_or("Click a source to open it")),
+                    ),
+            );
         }
         layout
     }
@@ -337,12 +652,14 @@ fn main() {
     let (send, actions) = async_channel::unbounded();
     let (states, updates) = async_channel::unbounded();
     let (ui, approvals) = async_channel::unbounded::<jobs::Approval>();
+    let (sources, citations) = async_channel::unbounded::<project_call::Sources>();
+    let projects = std::env::var_os("COMPANION_PROJECTS").is_some();
     let worker = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("voice runtime")
-            .block_on(voice::run(actions, states, ui))
+            .block_on(voice::run(actions, states, ui, sources))
     });
     let shutdown = send.clone();
     gpui_platform::application().run(move |cx| {
@@ -353,7 +670,8 @@ fn main() {
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let mut bounds = Bounds::centered(None, size(px(410.), px(58.)), cx);
+        let width = if projects { 584. } else { 410. };
+        let mut bounds = Bounds::centered(None, size(px(width), px(58.)), cx);
         if let Some(screen) = cx.active_display().or_else(|| cx.primary_display()) {
             let area = screen.visible_bounds();
             bounds.origin = point(
@@ -374,16 +692,26 @@ fn main() {
         };
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(move |cx: &mut Context<Pill>| {
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     while let Ok(state) = updates.recv().await {
                         if this
-                            .update(cx, |pill, cx| {
+                            .update_in(cx, |pill, window, cx| {
                                 if pill.state.connected() != state.connected()
                                     || pill.state.active() != state.active()
                                 {
                                     pill.hint = None;
                                 }
                                 pill.state = state;
+                                if !state.connected() {
+                                    pill.source_error = false;
+                                    if let Some(prompt) = pill.approval.take() {
+                                        prompt.answer.close();
+                                    }
+                                }
+                                if !state.project || !state.connected() {
+                                    pill.clear_sources();
+                                }
+                                pill.resize(window);
                                 cx.notify()
                             })
                             .is_err()
@@ -391,9 +719,14 @@ fn main() {
                             return;
                         }
                     }
-                    let _ = this.update(cx, |pill, cx| {
+                    let _ = this.update_in(cx, |pill, window, cx| {
                         pill.state.phase = Phase::Failed;
                         pill.state.error = Some("Voice worker stopped");
+                        pill.clear_sources();
+                        if let Some(prompt) = pill.approval.take() {
+                            prompt.answer.close();
+                        }
+                        pill.resize(window);
                         cx.notify();
                     });
                 })
@@ -406,8 +739,14 @@ fn main() {
                         }
                         if this
                             .update_in(cx, |pill, window, cx| {
-                                window.resize(size(px(410.), px(350.)));
+                                if !pill.state.connected() || answer.is_closed() {
+                                    prompt.answer.close();
+                                    return;
+                                }
+                                pill.clear_sources();
+                                pill.source_error = false;
                                 pill.approval = Some(prompt);
+                                pill.resize(window);
                                 cx.notify()
                             })
                             .is_err()
@@ -417,8 +756,14 @@ fn main() {
                         answer.closed().await;
                         if this
                             .update_in(cx, |pill, window, cx| {
-                                window.resize(size(px(410.), px(58.)));
-                                pill.approval = None;
+                                if pill
+                                    .approval
+                                    .as_ref()
+                                    .is_some_and(|prompt| prompt.answer.same_channel(&answer))
+                                {
+                                    pill.approval = None;
+                                }
+                                pill.resize(window);
                                 cx.notify()
                             })
                             .is_err()
@@ -428,8 +773,29 @@ fn main() {
                     }
                 })
                 .detach();
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(sources) = citations.recv().await {
+                        if this
+                            .update_in(cx, |pill, window, cx| {
+                                pill.show_sources(sources, window, cx);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = this.update_in(cx, |pill, window, cx| {
+                        pill.clear_sources();
+                        pill.resize(window);
+                        cx.notify();
+                    });
+                })
+                .detach();
                 Pill {
                     approval: None,
+                    sources: None,
+                    source_error: false,
+                    projects,
                     send,
                     state: State::default(),
                     hint: None,

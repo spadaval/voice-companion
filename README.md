@@ -8,6 +8,10 @@ or personal notes. Optional connections let you inspect Chromium tabs,
 send approved work to T3 Code and leave a follow-up in the same assistant
 inbox you use elsewhere.
 
+Choose **Projects voice** to ask where an authorized public project stands
+and open its evidence alongside the call. This optional button appears after
+[setting up project answers](docs/project-answers.md).
+
 **Upgrading Voice Companion?** Follow [Upgrade and roll back](#upgrade-and-roll-back)
 before replacing your current copy. The pill now says LoRA; the executable
 name, application ID, macOS bundle name and signing process are unchanged.
@@ -153,6 +157,28 @@ The colored bars reflect activity inferred from transcript events. They are not 
 
 Tool access is optional. Start the app from a terminal after choosing the services to connect. Quit any running copy first. On Linux run `./voice-companion` from that terminal. On macOS use `open --env COMPANION_CDP_PORT=9222 --env COMPANION_T3=1 "Voice Companion.app"` with just the options you want. In Windows PowerShell, set `$env:COMPANION_CDP_PORT = "9222"` or `$env:COMPANION_T3 = "1"` as needed before running `.\voice-companion.exe`.
 
+### Ask about a project
+
+[Authorize one public Atelier mission per project](docs/project-answers.md),
+quit any open copy and relaunch with `COMPANION_PROJECTS`. Choose
+**Projects voice**. Try “Where does Blue Ferry stand, and what is the
+evidence?” using the display name in your grant. Correct a mistaken target
+by naming the project again. The pill replaces its source card. Select
+**Evidence** to open the exact line. The default reader is GitHub. An
+optional T3 reader checks your own sharing grants again when you open it.
+
+A project call has no browser tools or general thread search. It sends your
+speech, the authorized display names and selected public excerpts to OpenAI.
+It cannot inspect an uncommitted draft. An answer covers the named mission.
+Confirm a deployment from its supporting evidence.
+
+To request work, first [connect the assistant inbox](#leave-a-follow-up-for-lora).
+Ask for a specific follow-up after the update. Read the proposed text, mission
+and revision in the pill. Use **Allow once** or **Deny**. A spoken yes cannot
+send it. A later project call can check the inbox status for that mission.
+An uncertain acceptance needs a check in the original inbox before you
+send anything again.
+
 ### Chromium
 
 Start Chromium or Chrome with a dedicated profile and loopback debugging. For example, on Linux run
@@ -281,6 +307,41 @@ python3 tests/fixture.py cargo test --locked fixture_tools -- --ignored
 The fixture creates a disposable headless Chromium profile with two local build pages and a simulated T3 MCP server. It tests the actual Codex worker, CDP reads, typing, clicking, screenshots, navigation, selection corrections, launch, send and run monitoring. The fixture gives both the MCP prompt and the assistant reply an agent author. Only the `assistant_message` item for the requested run should supply the result.
 
 In a separate signed-in Linux exercise with synthetic audio and a simulated T3 inbox, a spoken correction replaced the pending source before approval. One click queued one follow-up. After hangup a second call rediscovered the source and matched the completed run without another send. This exercise requires a simulated inbox with history and run status, beyond the minimal fixture in `tests/fixture.py`. The production T3 OAuth path and physical Mac voice still need verification. Neither exercise requires sending a message to a real T3 thread.
+
+### Windows voice check with generated audio
+
+Use the separate `voice-companion-project-voice-windows-x86_64` check
+artifact from the same successful native build. The ordinary app ZIP stays
+separate. Extract the check into a new folder. Sign in to the native Codex
+CLI and make sure a Windows US English speech synthesis voice is installed.
+From that folder, run the script in Windows PowerShell 5.1.
+
+```powershell
+powershell.exe -NoProfile -File .\project-voice.ps1
+```
+
+This starts a signed-in Live call and sends three generated phrases to OpenAI.
+It uses an in-memory audio source and a decoded audio sink, with the microphone
+and speakers unused. Synthetic project records and a simulated inbox keep T3
+and GitHub out of the test. A test-only approval queues one request in memory.
+The runner checks the corrected source URL without launching a browser.
+It reports counts and discards the child output. Returned signal measures
+audio energy. Check intelligibility, physical audio, source opening, native
+approval and the real T3 connection separately.
+
+An isolated integration harness can add `-FixtureReceipt` to obtain the
+random identifier of the in-memory test request and the index of its exact
+wording. The optional receipt is `ferry-v1-<index>-<UUID>`. It is available
+only for “Check the radio.” (0), “Check the radio” (1), “check the radio.”
+(2) or “check the radio” (3), with the exact Blue Ferry revision and mission
+marker. Any other wording reports `unavailable`. The receipt contains no
+transcript. It grants no T3 access. Never replay it against a real inbox.
+
+For a separate offline reader exercise, create an empty directory and run
+`python3 tests/seed-ferries.py <empty-directory>` from this checkout. It
+creates two fictional Git repositories and checks that both heads match
+the voice fixture. In the Blue Ferry repository, the evidence is line 3
+of `docs/checks.md`. No real grant or server is configured by this command.
 
 ## Download or publish a build
 
