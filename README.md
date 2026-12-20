@@ -174,7 +174,9 @@ With Google Chrome, Python 3 and a signed-in Codex CLI, run the following on a L
 python3 tests/fixture.py cargo test --locked fixture_tools -- --ignored
 ```
 
-The fixture creates a disposable headless Chromium profile with two local build pages and a simulated T3 MCP server. It tests the actual Codex worker, CDP reads, typing, clicking, screenshots, navigation, selection corrections, launch, send and run monitoring. The Linux synthetic voice check also passed in a separate run with these fixtures and a manual approval. The production T3 OAuth path and physical Mac voice still need verification. No test requires sending a message to a real T3 thread.
+The fixture creates a disposable headless Chromium profile with two local build pages and a simulated T3 MCP server. It tests the actual Codex worker, CDP reads, typing, clicking, screenshots, navigation, selection corrections, launch, send and run monitoring. The fixture gives both the MCP prompt and the assistant reply an agent author. Only the `assistant_message` item for the requested run should supply the result.
+
+In a separate signed-in Linux exercise with synthetic audio and a simulated T3 inbox, a spoken correction replaced the pending source before approval. One click queued one follow-up. After hangup a second call rediscovered the source and matched the completed run without another send. This exercise requires a simulated inbox with history and run status, beyond the minimal fixture in `tests/fixture.py`. The production T3 OAuth path and physical Mac voice still need verification. Neither exercise requires sending a message to a real T3 thread.
 
 ## Download or publish a build
 

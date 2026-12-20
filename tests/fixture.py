@@ -20,8 +20,7 @@ def mcp():
         "t3_project_list": dict(projects=[dict(id="fixture", title="Builds")]),
         "t3_thread_list": dict(threads=[thread]),
         "t3_thread_search": dict(matches=[thread]),
-        "t3_thread_read": dict(thread=thread, items=[
-            dict(runId="fixture-run", createdBy="agent", text="The missing test file was restored.")]),
+        "t3_thread_read": dict(thread=thread, items=[]),
         "t3_thread_send": dict(**run, delivery="started"),
         "t3_thread_launch": run,
         "t3_thread_wait": dict(**run, timedOut=False),
@@ -43,6 +42,19 @@ def mcp():
             if tool == "t3_thread_send":
                 assert args["threadId"] == "fixture-ci"
                 assert "205" in args["message"]
+                # A pre-send read cannot reveal which browser tab was selected.
+                # Both the prompt and the reply can have an agent author.
+                def item(kind, text, run_id="fixture-run"):
+                    return dict(type=kind, text=text, runId=run_id,
+                                createdBy="agent", sourceThreadId="fixture-ci")
+
+                operations["t3_thread_read"]["items"] = [
+                    item("user_message", "Investigate this failure."),
+                    item("assistant_message", "The missing test file was restored."),
+                    # Neither a later steer nor a different run supplies the answer.
+                    item("user_message", "Check the remaining files."),
+                    item("assistant_message", "A separate run finished.", "other-run"),
+                ]
             data = operations[tool]
             result = dict(content=[dict(type="text", text=json.dumps(data))], structuredContent=data)
         else:
