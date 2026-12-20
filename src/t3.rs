@@ -547,6 +547,21 @@ fn follow_up_status(items: &[Value], runs: &Value, inbox: &str, source: &str) ->
     )
 }
 
+// Only the server can prove that an input answers a live question.
+fn local_live_question_answer(item: &Value, inbox: &str) -> bool {
+    item["liveQuestionAnswer"].as_bool() == Some(true)
+        && item["type"] == "user_message"
+        && item["visibility"] == "local"
+        && item["sourceThreadId"] == inbox
+        && item["createdBy"] == "user"
+        && item["creationSource"] == "web"
+        && item["senderThreadId"].is_null()
+        && field(item, "runId").is_ok()
+        && item["position"].as_u64().is_some()
+        && item["text"].is_string()
+        && item["textTruncated"] == false
+}
+
 // MCP sends are user_message items created by an agent. Only local
 // incoming prompts can identify a follow-up. The text is never authority.
 fn follow_up_status_marker(items: &[Value], runs: &Value, inbox: &str, marker: &str) -> Value {
@@ -564,9 +579,20 @@ fn follow_up_status_marker(items: &[Value], runs: &Value, inbox: &str, marker: &
     }) {
         return unknown;
     }
+    // An input without a run cannot safely be attributed elsewhere. The
+    // optional server proof is true or absent; malformed proof must not
+    // disappear from either the prompt or input-count checks.
+    if items.iter().any(|item| {
+        (item["type"] == "user_message" && field(item, "runId").is_err())
+            || (item.get("liveQuestionAnswer").is_some()
+                && !local_live_question_answer(item, inbox))
+    }) {
+        return unknown;
+    }
     let mut matched = None;
     for item in items.iter().filter(|item| {
         item["type"] == "user_message"
+            && item.get("liveQuestionAnswer").is_none()
             && item["visibility"] == "local"
             && item["sourceThreadId"] == inbox
             && item["createdBy"] == "agent"
@@ -585,9 +611,15 @@ fn follow_up_status_marker(items: &[Value], runs: &Value, inbox: &str, marker: &
     }
     if let Some(request) = matched
         && let Ok(id) = field(request, "runId")
-        // Steering can add another input to an existing run. The
-        // timeline does not expose which prompt started that run.
-        && items.iter().filter(|i| i["type"] == "user_message" && i["runId"] == id).count() == 1
+        // A proved answer after this prompt is part of the same request.
+        // Every other input, including an unproved answer, may be a steer.
+        // Positions, rather than page order, establish which came first.
+        && items.iter().filter(|item| {
+            item["type"] == "user_message" && item["runId"] == id
+                && !(local_live_question_answer(item, inbox)
+                    && request["position"].as_u64().zip(item["position"].as_u64())
+                        .is_some_and(|(prompt, answer)| answer > prompt))
+        }).count() == 1
         && let Some(run) = runs.iter().find(|run| run["runId"] == id)
         && let Ok(status) = field(run, "status")
     {
@@ -688,6 +720,187 @@ mod inbox_tests {
         json!({"type":"user_message","visibility":"local","sourceThreadId":"assistant-inbox",
             "createdBy":"agent","creationSource":"mcp","runId":run,"position":position,
             "textTruncated":false,"text":message})
+    }
+
+    fn live_answer(run: &str, position: i32) -> Value {
+        json!({"type":"user_message","visibility":"local","sourceThreadId":"assistant-inbox",
+            "createdBy":"user","creationSource":"web","runId":run,"position":position,
+            "textTruncated":false,"text":"Five degrees.","liveQuestionAnswer":true})
+    }
+
+    #[test]
+    fn only_complete_local_proof_can_exempt_an_answer_after_the_prompt() -> Result<()> {
+        for marker in [
+            "\n\nLoRA follow-up for T3 thread: source".to_owned(),
+            project_marker(PROJECT)?,
+        ] {
+            let request = incoming(Some(json!(format!("Check the radio.{marker}"))), "x", 2);
+            let mut answer = live_answer("x", 3);
+            // Quoting the marker in an answer never makes it the request.
+            answer["text"] = json!(format!("Five degrees.{marker}"));
+            let runs =
+                json!([{"runId":"x","status":"completed","startedAt":"2026-12-19T10:00:00Z"}]);
+            let check =
+                |items: &[Value]| follow_up_status_marker(items, &runs, "assistant-inbox", &marker);
+            let recent = json!({"match":"recent","runId":"x","status":"completed"});
+            assert_eq!(check(std::slice::from_ref(&request)), recent);
+            let mut legacy = request.clone();
+            legacy.as_object_mut().unwrap().remove("position");
+            assert_eq!(check(&[legacy]), recent);
+            assert_eq!(check(&[request.clone(), answer.clone()]), recent);
+            assert_eq!(check(&[answer.clone(), request.clone()]), recent);
+            assert_eq!(check(std::slice::from_ref(&answer))["match"], "unknown");
+            for key in [
+                "liveQuestionAnswer",
+                "type",
+                "visibility",
+                "sourceThreadId",
+                "createdBy",
+                "creationSource",
+                "runId",
+                "position",
+                "text",
+                "textTruncated",
+            ] {
+                for missing in [false, true] {
+                    let mut partial = answer.clone();
+                    if missing {
+                        partial.as_object_mut().unwrap().remove(key);
+                    } else {
+                        partial[key] = Value::Null;
+                    }
+                    assert_eq!(
+                        check(&[request.clone(), partial])["match"],
+                        "unknown",
+                        "{key}"
+                    );
+                }
+            }
+            for (key, value) in [
+                ("liveQuestionAnswer", json!(false)),
+                ("liveQuestionAnswer", json!("true")),
+                ("liveQuestionAnswer", json!(1)),
+                ("liveQuestionAnswer", json!({"answer":true})),
+                ("type", json!("assistant_message")),
+                ("visibility", json!("inherited")),
+                ("sourceThreadId", json!("other-inbox")),
+                ("createdBy", json!("agent")),
+                ("creationSource", json!("mcp")),
+                ("senderThreadId", json!("other-thread")),
+                ("runId", json!("")),
+                ("runId", json!(5)),
+                ("position", json!(1)),
+                ("position", json!(2)),
+                ("position", json!(-1)),
+                ("position", json!("3")),
+                ("text", json!({"answer":"Five degrees."})),
+                ("textTruncated", json!(true)),
+                ("textTruncated", json!("false")),
+            ] {
+                let mut changed = answer.clone();
+                changed[key] = value;
+                assert_eq!(
+                    check(&[request.clone(), changed])["match"],
+                    "unknown",
+                    "{key}"
+                );
+            }
+            for position in [Value::Null, json!("2"), json!(-1), json!(3), json!(4)] {
+                let mut changed = request.clone();
+                changed["position"] = position;
+                assert_eq!(check(&[changed, answer.clone()])["match"], "unknown");
+            }
+            let mut inconsistent = request.clone();
+            inconsistent["liveQuestionAnswer"] = json!(true);
+            assert_eq!(check(&[inconsistent])["match"], "unknown");
+            let mut partial = answer.clone();
+            partial
+                .as_object_mut()
+                .unwrap()
+                .remove("liveQuestionAnswer");
+            partial.as_object_mut().unwrap().remove("runId");
+            assert_eq!(check(&[request.clone(), partial])["match"], "unknown");
+            let steer = incoming(Some(json!("Change the target.")), "x", 4);
+            assert_eq!(
+                check(&[request.clone(), answer.clone(), steer.clone()])["match"],
+                "unknown"
+            );
+            assert_eq!(
+                check(&[request.clone(), live_answer("other-run", 3), steer])["match"],
+                "unknown"
+            );
+            let second = incoming(Some(request["text"].clone()), "x", 4);
+            assert_eq!(
+                check(&[request.clone(), answer.clone(), second])["match"],
+                "multiple"
+            );
+            let mut hidden = runs.clone();
+            hidden
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"runId":"hidden","status":"queued","startedAt":null}));
+            assert_eq!(
+                follow_up_status_marker(&[request, answer], &hidden, "assistant-inbox", &marker)["match"],
+                "unknown"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proved_answers_survive_pagination_without_exposing_project_details() -> Result<()> {
+        for project in [false, true] {
+            let marker = if project {
+                project_marker(PROJECT)?
+            } else {
+                "\n\nLoRA follow-up for T3 thread: source".to_owned()
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut t3 = T3 {
+                inbox: Some("assistant-inbox".into()),
+                fixture: Some(Box::new({
+                    let calls = calls.clone();
+                    move |name, args| {
+                        assert_eq!(name, "t3_thread_read");
+                        assert_eq!(args["threadId"], "assistant-inbox");
+                        assert_eq!(args["view"], "messages");
+                        let page = calls.fetch_add(1, Ordering::SeqCst);
+                        if page == 0 {
+                            assert_eq!(args["limit"], 50);
+                            assert_eq!(args["runLimit"], 50);
+                            let mut answer = live_answer("x", 3);
+                            answer["requestId"] = json!("synthetic-question");
+                            answer["responseMetadata"] = json!({"choice":"synthetic-choice"});
+                            Ok(json!({"thread":{"threadId":"assistant-inbox"},
+                                "items":[answer,{"type":"assistant_message","runId":"x","position":4,"text":"Done."}],
+                                "recentRuns":[{"runId":"x","status":"completed","startedAt":"2026-12-19T10:00:00Z"}],
+                                "earlierPosition":3}))
+                        } else {
+                            assert_eq!(page, 1);
+                            assert_eq!(args["beforePosition"], 3);
+                            assert_eq!(args["limit"], 48);
+                            assert!(args["runLimit"].is_null());
+                            Ok(json!({"thread":{"threadId":"assistant-inbox"},
+                                "items":[incoming(Some(json!(format!("Check the radio.{marker}"))),"x",2)]}))
+                        }
+                    }
+                })),
+                ..T3::default()
+            };
+            let result = if project {
+                t3.project_status(PROJECT).await?
+            } else {
+                t3.inbox_status("assistant-inbox", "source").await?
+            };
+            let expected = if project {
+                json!({"match":"recent","status":"completed"})
+            } else {
+                json!({"match":"recent","runId":"x","status":"completed"})
+            };
+            assert_eq!(result, expected);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1200,13 +1413,16 @@ mod inbox_tests {
     async fn the_window_cannot_start_midway_through_the_matching_run() -> Result<()> {
         let mut t3 = T3 {
             fixture: Some(Box::new(|_, _| {
-                let mut rows = vec![incoming(
-                    Some(json!("Ask again\n\nLoRA follow-up for T3 thread: source")),
-                    "x",
-                    8,
-                )];
+                let mut rows = vec![
+                    incoming(
+                        Some(json!("Ask again\n\nLoRA follow-up for T3 thread: source")),
+                        "x",
+                        8,
+                    ),
+                    live_answer("x", 9),
+                ];
                 rows.extend(
-                    (9..58).map(|p| json!({"type":"assistant_message","runId":"z","position":p})),
+                    (10..58).map(|p| json!({"type":"assistant_message","runId":"z","position":p})),
                 );
                 Ok(
                     json!({"thread":{"threadId":"assistant-inbox"},"items":rows,"earlierPosition":8,
