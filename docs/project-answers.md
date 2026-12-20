@@ -190,11 +190,12 @@ Public errors contain only fixed messages, never source bodies or configuration.
 
 When checking a follow-up, a local answer to a live question stays with the
 original request only when T3 proves that it answered after the prompt in the
-same run. A second request or steer, an older server without that proof, or
-incomplete evidence leaves the status uncertain. Answers cannot identify a
-follow-up on their own. Project status returns no inbox text, request identifiers
-or answer metadata. A completed run does not prove that an external action
-succeeded; check its evidence in the original inbox.
+same run. T3 checks the stored records before shortening the displayed answer.
+A shortened prompt cannot identify a follow-up. Neither can an answer.
+A second request or steer, an older server without proof for the second input,
+or incomplete evidence leaves the status uncertain. Project status returns no
+inbox text, request identifiers or answer metadata. A completed run cannot
+prove an external action succeeded. Check the evidence in the original inbox.
 
 The module's unit tests inject synthetic transport and temporary grant files.
 They make no GitHub requests and use no real projects, browser profiles,

@@ -559,7 +559,8 @@ fn local_live_question_answer(item: &Value, inbox: &str) -> bool {
         && field(item, "runId").is_ok()
         && item["position"].as_u64().is_some()
         && item["text"].is_string()
-        && item["textTruncated"] == false
+        // The proof binds full records. Only the prompt needs a complete marker.
+        && item["textTruncated"].is_boolean()
 }
 
 // MCP sends are user_message items created by an agent. Only local
@@ -749,6 +750,17 @@ mod inbox_tests {
             assert_eq!(check(&[legacy]), recent);
             assert_eq!(check(&[request.clone(), answer.clone()]), recent);
             assert_eq!(check(&[answer.clone(), request.clone()]), recent);
+            // T3 proves the relationship before truncating displayed text.
+            // A long answer must not hide this run or an unrelated follow-up.
+            let mut excerpt = answer.clone();
+            excerpt["text"] = json!("A".repeat(4608));
+            excerpt["textTruncated"] = json!(true);
+            assert_eq!(check(&[request.clone(), excerpt.clone()]), recent);
+            excerpt["runId"] = json!("other-run");
+            assert_eq!(check(&[request.clone(), excerpt]), recent);
+            let mut short_prompt = request.clone();
+            short_prompt["textTruncated"] = json!(true);
+            assert_eq!(check(&[short_prompt, answer.clone()])["match"], "unknown");
             assert_eq!(check(std::slice::from_ref(&answer))["match"], "unknown");
             for key in [
                 "liveQuestionAnswer",
@@ -794,7 +806,6 @@ mod inbox_tests {
                 ("position", json!(-1)),
                 ("position", json!("3")),
                 ("text", json!({"answer":"Five degrees."})),
-                ("textTruncated", json!(true)),
                 ("textTruncated", json!("false")),
             ] {
                 let mut changed = answer.clone();
