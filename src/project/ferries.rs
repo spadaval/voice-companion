@@ -33,6 +33,32 @@ impl Transport for Ferries {
 
 pub(crate) fn fixture() -> (tempfile::TempDir, Projects) {
     let records: Value = serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap();
+    with_records(records)
+}
+
+pub(crate) fn without_excerpts() -> (tempfile::TempDir, Projects) {
+    let mut records: Value =
+        serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap();
+    let files = &mut records["blue"]["files"];
+    for (path, headings) in [
+        (".atelier/missions/blue-ab12/mission.md", &["Result"][..]),
+        (
+            ".atelier/missions/blue-ab12/decisions.md",
+            &["Decision"][..],
+        ),
+        ("docs/checks.md", &["Verification", "Next"][..]),
+    ] {
+        let mut body = files[path].as_str().unwrap().to_owned();
+        for heading in headings {
+            let start = format!("## {heading}\n\n");
+            body = body.replace(&start, &format!("{start}See /omitted/ "));
+        }
+        files[path] = Value::String(body);
+    }
+    with_records(records)
+}
+
+fn with_records(records: Value) -> (tempfile::TempDir, Projects) {
     let mut grants = Vec::new();
     for key in ["red", "blue"] {
         let mission = format!(".atelier/missions/{key}-ab12/mission.md");

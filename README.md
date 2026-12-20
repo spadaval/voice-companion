@@ -176,18 +176,18 @@ To request work, first [connect the assistant inbox](#leave-a-follow-up-for-lora
 Ask for a specific follow-up after the update. Read the proposed text, mission
 and revision in the pill. Use **Allow once** or **Deny**. A spoken yes cannot
 send it. A later project call can check the inbox status for that mission.
-An uncertain acceptance needs a check in the original inbox before you
-send anything again.
+If the update has no usable sources, it cannot start a follow-up. An expired
+approval or a failed source check leaves the request unsent.
 
 After an accepted send, the pill shows the project and **Accepted · queued**
 or **Accepted · started**. This confirms delivery only. Asking about a past
-follow-up shows its verified recent run state, such as **Recent run · completed**;
-it does not prove the task's real-world result. If delivery or status is
+follow-up shows its verified recent run state, such as **Recent run · completed**.
+Check the original evidence for the task's real-world result. If delivery or status is
 unconfirmed, check the original inbox. The app never retries a send.
 
 Use **Dismiss** to hide the receipt. A new request, reset, ended call or revoked
 project grant clears it too. Receipts last only for this call. Request a fresh
-project update before proposing another send; it still needs **Allow once**.
+project update before proposing another send. It still needs **Allow once**.
 
 ### Chromium
 

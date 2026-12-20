@@ -76,6 +76,7 @@ impl T3 {
         commit: &str,
         message: &str,
         ui: &Sender<Approval>,
+        dispatched: &mut bool,
         validate: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         let inbox = self.inbox.clone().context("No assistant inbox")?;
@@ -98,7 +99,7 @@ impl T3 {
             .await
             .map_err(|_| anyhow::anyhow!("Project authorization or revision changed"))?;
         let receipt = self
-            .call("t3_thread_send", params)
+            .call_tracking_dispatch("t3_thread_send", params, dispatched)
             .await
             .map_err(|_| anyhow::anyhow!("Project handoff unconfirmed"))?;
         ensure!(receipt["threadId"] == inbox, "Wrong inbox receipt");
@@ -208,8 +209,18 @@ impl T3 {
     }
 
     async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        self.call_tracking_dispatch(name, args, &mut false).await
+    }
+
+    async fn call_tracking_dispatch(
+        &mut self,
+        name: &str,
+        args: Value,
+        dispatched: &mut bool,
+    ) -> Result<Value> {
         #[cfg(test)]
         if let Some(call) = &mut self.fixture {
+            *dispatched = true;
             return call(name, &args);
         }
         ensure!(
@@ -227,6 +238,9 @@ impl T3 {
             }
         };
         self.serial += 1;
+        // Everything above can fail before the tool sees a request. From
+        // here on, a missing response cannot establish non-delivery.
+        *dispatched = true;
         let mut r = timeout(
             Duration::from_secs(40),
             rpc.request(
@@ -927,6 +941,7 @@ mod inbox_tests {
     async fn project_handoff_survives_a_session_without_replaying_or_selecting_threads()
     -> Result<()> {
         let queue = Queue::default();
+        let mut dispatched = false;
         let mut first = client(queue.clone());
         first.selected = Some("current".into());
         assert!(first.has_inbox());
@@ -940,7 +955,7 @@ mod inbox_tests {
         let approved = Arc::new(AtomicUsize::new(0));
         let validated = Arc::new(AtomicUsize::new(0));
         let (result, _) = tokio::join!(
-            first.queue_project(PROJECT, REVISION, &message, &ui, async {
+            first.queue_project(PROJECT, REVISION, &message, &ui, &mut dispatched, async {
                 assert_eq!(approved.load(Ordering::SeqCst), 1);
                 assert!(queue.lock().unwrap().is_empty());
                 validated.fetch_add(1, Ordering::SeqCst);
@@ -1019,6 +1034,7 @@ mod inbox_tests {
 
     #[tokio::test]
     async fn project_denial_correction_and_failed_revalidation_never_send() -> Result<()> {
+        let mut dispatched = false;
         let queue = Queue::default();
         let mut t3 = client(queue.clone());
         let (ui, prompts) = async_channel::unbounded();
@@ -1028,7 +1044,14 @@ mod inbox_tests {
             Ok(())
         };
         let stale = {
-            let pending = t3.queue_project(PROJECT, REVISION, "Original request", &ui, validate());
+            let pending = t3.queue_project(
+                PROJECT,
+                REVISION,
+                "Original request",
+                &ui,
+                &mut dispatched,
+                validate(),
+            );
             tokio::pin!(pending);
             tokio::select! {
                 biased;
@@ -1044,6 +1067,7 @@ mod inbox_tests {
                     REVISION,
                     "Corrected request",
                     &ui,
+                    &mut dispatched,
                     validate()
                 ),
                 async {
@@ -1058,10 +1082,17 @@ mod inbox_tests {
         }
         assert_eq!(checked.load(Ordering::SeqCst), 0);
         let (result, _) = tokio::join!(
-            t3.queue_project(PROJECT, REVISION, "New request", &ui, async {
-                checked.fetch_add(1, Ordering::SeqCst);
-                bail!("private grant/revision detail")
-            }),
+            t3.queue_project(
+                PROJECT,
+                REVISION,
+                "New request",
+                &ui,
+                &mut dispatched,
+                async {
+                    checked.fetch_add(1, Ordering::SeqCst);
+                    bail!("private grant/revision detail")
+                }
+            ),
             async {
                 prompts
                     .recv()
@@ -1081,10 +1112,17 @@ mod inbox_tests {
         // Losing the call during asynchronous grant revalidation cannot send.
         let (entered, waiting) = async_channel::bounded(1);
         {
-            let pending = t3.queue_project(PROJECT, REVISION, "Pending grant", &ui, async {
-                entered.send(()).await?;
-                std::future::pending::<Result<()>>().await
-            });
+            let pending = t3.queue_project(
+                PROJECT,
+                REVISION,
+                "Pending grant",
+                &ui,
+                &mut dispatched,
+                async {
+                    entered.send(()).await?;
+                    std::future::pending::<Result<()>>().await
+                },
+            );
             tokio::pin!(pending);
             tokio::select! {
                 biased;
@@ -1098,26 +1136,42 @@ mod inbox_tests {
         assert!(queue.lock().unwrap().is_empty() && prompts.is_empty());
         drop(prompts);
         assert!(
-            t3.queue_project(PROJECT, REVISION, "UI lost", &ui, validate())
-                .await
-                .is_err()
+            t3.queue_project(
+                PROJECT,
+                REVISION,
+                "UI lost",
+                &ui,
+                &mut dispatched,
+                validate()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(checked.load(Ordering::SeqCst), 1);
         let mut absent = T3::default();
         assert!(!absent.has_inbox());
         assert!(
             absent
-                .queue_project(PROJECT, REVISION, "No inbox", &ui, validate())
+                .queue_project(
+                    PROJECT,
+                    REVISION,
+                    "No inbox",
+                    &ui,
+                    &mut dispatched,
+                    validate()
+                )
                 .await
                 .is_err()
         );
         assert!(absent.project_status(PROJECT).await.is_err());
         assert_eq!(checked.load(Ordering::SeqCst), 1);
+        assert!(!dispatched);
         Ok(())
     }
 
     #[tokio::test]
     async fn a_lost_project_reply_is_not_retried_and_status_has_no_ids() -> Result<()> {
+        let mut dispatched = false;
         let queue = Queue::default();
         let mut t3 = client(queue.clone());
         t3.fixture = Some(Box::new({
@@ -1130,7 +1184,14 @@ mod inbox_tests {
         }));
         let (ui, prompts) = async_channel::unbounded();
         let (result, _) = tokio::join!(
-            t3.queue_project(PROJECT, REVISION, "Requested update", &ui, async { Ok(()) }),
+            t3.queue_project(
+                PROJECT,
+                REVISION,
+                "Requested update",
+                &ui,
+                &mut dispatched,
+                async { Ok(()) }
+            ),
             async {
                 prompts
                     .recv()
@@ -1146,6 +1207,7 @@ mod inbox_tests {
             result.unwrap_err().to_string(),
             "Project handoff unconfirmed"
         );
+        assert!(dispatched);
         drop(t3);
         let mut second = client(queue.clone());
         assert_eq!(

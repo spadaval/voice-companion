@@ -335,8 +335,15 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
     let choices = access.list();
     let (sources, cards) = async_channel::unbounded();
     for choice in choices {
-        let (text, state) =
-            resolve(&access, &mut t3, &ui, Intent::Read(choice.clone()), None).await?;
+        let (text, state) = resolve(
+            &access,
+            &mut t3,
+            &ui,
+            Intent::Read(choice.clone()),
+            None,
+            RESOLVE_LIMIT,
+        )
+        .await;
         verify_reply(&text, &choice.name)?;
         let (_, answer) = state.unwrap().into_selection().unwrap();
         let card = Card::present(Panel::Sources(choice.clone(), answer.clone()), &sources)?;
@@ -353,7 +360,8 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                 &mut t3,
                 &ui,
                 Intent::Queue("Check the radio".into()),
-                Some((choice.clone(), answer.clone()))
+                Some((choice.clone(), answer.clone())),
+                RESOLVE_LIMIT
             ),
             async {
                 prompts
@@ -366,7 +374,7 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                     .unwrap();
             }
         );
-        let (speech, panel) = denied?;
+        let (speech, panel) = denied;
         assert!(speech.contains("Nothing was sent") && panel.is_none());
         let (result, _) = tokio::join!(
             resolve(
@@ -374,7 +382,8 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                 &mut t3,
                 &ui,
                 Intent::Queue("Check the radio".into()),
-                Some((choice, answer))
+                Some((choice, answer)),
+                RESOLVE_LIMIT
             ),
             async {
                 let prompt = prompts.recv().await.unwrap();
@@ -382,13 +391,8 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                 prompt.answer.send(true).await.unwrap();
             }
         );
-        assert!(matches!(
-            result?.1,
-            Some(Panel::Receipt {
-                outcome: Receipt::DeliveryUnconfirmed,
-                ..
-            })
-        ));
+        assert_eq!(result.0, NOT_SENT);
+        assert!(result.1.is_none());
         assert!(card.open(&access, 2, &viewer()).await.is_err());
     }
     assert!(sent.lock().unwrap().is_empty());
@@ -422,7 +426,15 @@ async fn a_missing_inbox_or_an_old_status_does_not_create_a_send_selection() -> 
         None,
         false,
     )?;
-    let (reply, card) = resolve(&access, &mut T3::default(), &ui, intent, None).await?;
+    let (reply, card) = resolve(
+        &access,
+        &mut T3::default(),
+        &ui,
+        intent,
+        None,
+        RESOLVE_LIMIT,
+    )
+    .await;
     assert!(reply.contains("no assistant inbox") && card.is_none());
     let message = format!(
         "Check the radio.\n\nAtelier revision: {BLUE_SHA}\n\nLoRA follow-up for Atelier mission: {BLUE_MISSION}"
@@ -434,8 +446,9 @@ async fn a_missing_inbox_or_an_old_status_does_not_create_a_send_selection() -> 
         &ui,
         Intent::Status(choices[1].clone()),
         None,
+        RESOLVE_LIMIT,
     )
-    .await?;
+    .await;
     assert!(reply.contains("completed") && prompts.is_empty());
     assert!(matches!(
         card,
@@ -493,6 +506,66 @@ fn receipt_labels_cannot_copy_server_text_or_overclaim_delivery() {
 }
 
 #[tokio::test]
+async fn omitted_passages_do_not_select_a_project_for_later_writes() -> Result<()> {
+    let (_dir, access) = crate::project::ferries::without_excerpts();
+    let (ui, prompts) = async_channel::unbounded();
+    let sent = Dispatches::default();
+    let (text, card) = resolve(
+        &access,
+        &mut bridge(&sent),
+        &ui,
+        Intent::Read(access.list().remove(1)),
+        None,
+        RESOLVE_LIMIT,
+    )
+    .await;
+    let reply: Value = serde_json::from_str(&text)?;
+    assert_eq!(reply["passages"], json!([]));
+    assert_eq!(reply["omitted"].as_array().unwrap().len(), 4);
+    assert!(card.is_none() && prompts.is_empty() && sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_approval_and_failed_preflight_confirm_that_nothing_was_sent() -> Result<()> {
+    let (dir, access) = fixture();
+    let choice = access.list().remove(1);
+    let answer = access.answer(&choice.handle).await?;
+    let sent = Dispatches::default();
+    let mut t3 = bridge(&sent);
+    let (ui, prompts) = async_channel::unbounded();
+    // The synthetic preflight is ready on the first poll. Expire the request
+    // with the approval still on screen, then try a late click.
+    let (speech, panel) = resolve(
+        &access,
+        &mut t3,
+        &ui,
+        Intent::Queue("Check the radio.".into()),
+        Some((choice.clone(), answer.clone())),
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(speech, NOT_SENT);
+    assert!(panel.is_none());
+    let late = prompts.try_recv()?;
+    assert!(late.answer.try_send(true).is_err());
+
+    fs::remove_file(dir.path().join("grants.json"))?;
+    let (speech, panel) = resolve(
+        &access,
+        &mut t3,
+        &ui,
+        Intent::Queue("Check the radio.".into()),
+        Some((choice, answer)),
+        RESOLVE_LIMIT,
+    )
+    .await;
+    assert_eq!(speech, NOT_SENT);
+    assert!(panel.is_none() && prompts.is_empty() && sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_receipts_replace_sources_without_selecting_another_send_or_changing_speech()
 -> Result<()> {
     let (_dir, access) = fixture();
@@ -513,7 +586,8 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
             &mut t3,
             &ui,
             Intent::Queue("Check the radio.".into()),
-            previous
+            previous,
+            RESOLVE_LIMIT
         ),
         async {
             let prompt = prompts.recv().await.unwrap();
@@ -527,7 +601,7 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
             prompt.answer.send(true).await.unwrap();
         }
     );
-    let (speech, panel) = result?;
+    let (speech, panel) = result;
     assert_eq!(
         serde_json::from_str::<Value>(&speech)?,
         json!({
@@ -560,8 +634,9 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
         &ui,
         Intent::Status(choice),
         None,
+        RESOLVE_LIMIT,
     )
-    .await?;
+    .await;
     assert_eq!(
         serde_json::from_str::<Value>(&speech)?,
         json!({
@@ -604,7 +679,8 @@ async fn a_lost_send_reply_shows_only_an_unconfirmed_receipt_and_is_never_retrie
             &mut t3,
             &ui,
             Intent::Queue("Check the radio.".into()),
-            Some((choice, answer))
+            Some((choice, answer)),
+            RESOLVE_LIMIT
         ),
         async {
             prompts
@@ -617,7 +693,7 @@ async fn a_lost_send_reply_shows_only_an_unconfirmed_receipt_and_is_never_retrie
                 .unwrap();
         }
     );
-    let (speech, panel) = result?;
+    let (speech, panel) = result;
     assert_eq!(speech, UNCERTAIN);
     let panel = panel.context("Missing unconfirmed receipt")?;
     assert!(matches!(

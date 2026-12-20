@@ -433,6 +433,8 @@ async fn next(inbox: &Receiver<Request>, card: Option<&Card>) -> Result<Action> 
 
 const UNAVAILABLE: &str = "The project selector is unavailable. No new request was sent.";
 const CHECK_AGAIN: &str = "I couldn't confirm the current project sources. Ask for a fresh update.";
+const RESOLVE_LIMIT: Duration = Duration::from_secs(150);
+const NOT_SENT: &str = "Nothing was sent. Ask for a fresh update before making a new request.";
 const UNCERTAIN: &str =
     "No new acceptance confirmed. Check the original inbox before asking again.";
 const CHOOSE: &str =
@@ -445,6 +447,49 @@ async fn resolve(
     ui: &Sender<Approval>,
     intent: Intent,
     previous: Option<(ProjectChoice, ProjectAnswer)>,
+    limit: Duration,
+) -> (String, Option<Panel>) {
+    // Each request owns this flag. A timeout during approval or source
+    // validation is a known non-send. After a transport write is possible
+    // the same timeout leaves delivery uncertain.
+    let writing = matches!(intent, Intent::Queue(_));
+    let status = matches!(intent, Intent::Status(_));
+    let fallback = match &intent {
+        Intent::Queue(_) => previous.as_ref().map(|(choice, _)| Panel::Receipt {
+            name: choice.name.clone(),
+            outcome: Receipt::DeliveryUnconfirmed,
+        }),
+        Intent::Status(choice) => Some(Panel::Receipt {
+            name: choice.name.clone(),
+            outcome: Receipt::StatusUnconfirmed,
+        }),
+        _ => None,
+    };
+    let mut dispatched = false;
+    let result = time::timeout(
+        limit,
+        execute(access, t3, ui, intent, previous, &mut dispatched),
+    )
+    .await;
+    match result {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) if e.is::<crate::t3::NotApproved>() => {
+            ("No approval was given. Nothing was sent.".into(), None)
+        }
+        _ if dispatched => (UNCERTAIN.into(), fallback),
+        _ if writing => (NOT_SENT.into(), None),
+        _ if status => (STATUS_UNAVAILABLE.into(), fallback),
+        _ => (CHECK_AGAIN.into(), None),
+    }
+}
+
+async fn execute(
+    access: &Projects,
+    t3: &mut T3,
+    ui: &Sender<Approval>,
+    intent: Intent,
+    previous: Option<(ProjectChoice, ProjectAnswer)>,
+    dispatched: &mut bool,
 ) -> Result<(String, Option<Panel>)> {
     match intent {
         Intent::Clarify => Ok((CHOOSE.into(), None)),
@@ -467,7 +512,9 @@ async fn resolve(
                     .context("Invalid passage")?
                     .remove("source_handle");
             }
-            Ok((speech.to_string(), Some(Panel::Sources(choice, answer))))
+            let panel =
+                (!answer.local_sources().is_empty()).then_some(Panel::Sources(choice, answer));
+            Ok((speech.to_string(), panel))
         }
         Intent::Status(choice) => {
             let address = access.authorized_mission(&choice.handle)?;
@@ -493,28 +540,24 @@ async fn resolve(
             let commit = &list.first().context("Missing source")?.commit;
             access.recheck(&answer).await?;
             let receipt = t3
-                .queue_project(&answer.mission_address(), commit, &message, ui, async {
-                    access.recheck(&answer).await?;
-                    Ok(())
-                })
-                .await;
-            // Even an ambiguous reply consumes the opportunity to submit. A
-            // later send requires a fresh selection and another local click.
-            let (message, outcome) = match receipt {
-                Ok(receipt) => (
-                    json!({"project":choice.name,"inbox":receipt,
-                "scope":"Accepted only. Check the result from the original inbox."})
-                    .to_string(),
-                    Some(Receipt::delivery(&receipt)),
-                ),
-                Err(e) if e.is::<crate::t3::NotApproved>() => {
-                    ("No approval was given. Nothing was sent.".into(), None)
-                }
-                Err(_) => (UNCERTAIN.into(), Some(Receipt::DeliveryUnconfirmed)),
-            };
+                .queue_project(
+                    &answer.mission_address(),
+                    commit,
+                    &message,
+                    ui,
+                    dispatched,
+                    async {
+                        access.recheck(&answer).await?;
+                        Ok(())
+                    },
+                )
+                .await?;
+            let outcome = Receipt::delivery(&receipt);
+            let message = json!({"project":choice.name,"inbox":receipt,
+                "scope":"Accepted only. Check the result from the original inbox."});
             Ok((
-                message,
-                outcome.map(|outcome| Panel::Receipt {
+                message.to_string(),
+                Some(Panel::Receipt {
                     name: choice.name,
                     outcome,
                 }),
@@ -573,32 +616,11 @@ async fn serve(
             result=time::timeout(Duration::from_secs(45),classify(&request.text,&choices,selected,inbox_enabled))=>result,
         };
         let (message, new_card) = match result {
-            Ok(Ok(intent)) => {
-                let writing = matches!(intent, Intent::Queue(_));
-                let status = matches!(intent, Intent::Status(_));
-                let fallback = match &intent {
-                    Intent::Queue(_) => prior.as_ref().map(|(choice, _)| Panel::Receipt {
-                        name: choice.name.clone(),
-                        outcome: Receipt::DeliveryUnconfirmed,
-                    }),
-                    Intent::Status(choice) => Some(Panel::Receipt {
-                        name: choice.name.clone(),
-                        outcome: Receipt::StatusUnconfirmed,
-                    }),
-                    _ => None,
-                };
-                let result = tokio::select! {
-                    biased;
-                    next=inbox.recv()=>{pending=Some(next?);continue},
-                    r=time::timeout(Duration::from_secs(150),resolve(access,&mut t3,&ui,intent,prior))=>r,
-                };
-                match result {
-                    Ok(Ok(answer)) => answer,
-                    _ if writing => (UNCERTAIN.into(), fallback),
-                    _ if status => (STATUS_UNAVAILABLE.into(), fallback),
-                    _ => (CHECK_AGAIN.into(), None),
-                }
-            }
+            Ok(Ok(intent)) => tokio::select! {
+                biased;
+                next=inbox.recv()=>{pending=Some(next?);continue},
+                answer=resolve(access,&mut t3,&ui,intent,prior,RESOLVE_LIMIT)=>answer,
+            },
             _ => (UNAVAILABLE.into(), None),
         };
         ensure!(!access.list().is_empty(), "Project access changed");

@@ -206,7 +206,11 @@ name and fixed delivery or run-state labels. It copies no inbox text or IDs.
 Its lifetime uses the same channels as source cards, closes on replacement or
 call teardown, and never retains a selection for another write. Dismiss closes
 it locally. Speech receives the same sanitized reply as before.
-Public errors contain only fixed messages, never source bodies or configuration.
+An answer with no publishable excerpts has no source card and cannot supply
+a follow-up target. The worker distinguishes an expired approval or failed
+recheck from a send with a missing reply. Once the transport can issue
+`t3_thread_send`, an unverified delivery stays unconfirmed. The worker never
+retries it. Public errors use fixed messages and omit configuration and source text.
 
 A reply from the web or mobile client stays with the follow-up only when T3
 proves that it answered a live question after the prompt in the same run.
