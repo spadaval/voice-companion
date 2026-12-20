@@ -8,37 +8,129 @@ or personal notes. Optional connections let you inspect Chromium tabs,
 send approved work to T3 Code and leave a follow-up in the same assistant
 inbox you use elsewhere.
 
-**Upgrading Voice Companion.** Keep your existing executable location,
-`COMPANION_*` settings, Codex login and `companion_t3` registration.
-The pill now says LoRA. The executable name, application ID, macOS bundle
-name and signing process are unchanged. There is no profile migration.
-After replacing a development build, check the microphone permission again
-before relying on it. If the microphone, speaker or sign-in is unavailable
-the app reports the problem. Close the new build and reopen the old one
-to roll back.
+**Upgrading Voice Companion?** Follow [Upgrade and roll back](#upgrade-and-roll-back)
+before replacing your current copy. The pill now says LoRA; the executable
+name, application ID, macOS bundle name and signing process are unchanged.
 
-## Try the Apple silicon prototype
+## Install a native build
 
-This build targets macOS 14 or newer. I tested startup on an M2 Air running macOS 26.5.2. Microphone capture and voice playback on macOS are unverified.
+Sign in to GitHub, open **Actions → Native builds** in this repository and
+choose a successful tag run for the version you want. Download the artifact
+for your platform. Builds appear after a maintainer pushes the version tag;
+there is no GitHub Release or automatic updater.
 
-Unzip the Mac build and open **Voice Companion.app**. Look for the floating pill at the top of the screen. The app has no Dock icon. Choose **Start voice** to make a call and grant microphone access when prompted. Use **End call** and then **×** to quit.
+| Platform | Download | Contents after extraction |
+| --- | --- | --- |
+| Apple silicon | `voice-companion-macos-arm64.zip` | `Voice Companion.app` |
+| Linux x64 | `voice-companion-linux-x86_64.tar.gz` | `voice-companion-linux-x86_64/` containing `voice-companion` and `README.md` |
+| Windows x64 | `voice-companion-windows-x86_64.zip` | `voice-companion.exe` at the ZIP root |
 
-Calls need the Codex CLI on the same Mac signed in with ChatGPT. If needed, install it with [Homebrew](https://formulae.brew.sh/cask/codex) using `brew install --cask codex`. Run `codex login status` in Terminal to check, or `codex login` to sign in. Finder launches also search `/opt/homebrew/bin` and `/usr/local/bin`. For a custom CLI location, quit the app and launch it from its directory with the following command.
+Calls need the [Codex CLI](https://github.com/openai/codex#installing-and-running-codex-cli)
+on the same OS and under the same user as the app. Run `codex login status`;
+if needed, run `codex login` and choose ChatGPT. API-key accounts are rejected.
+Linux was tested with CLI version 0.178.0. This client uses experimental
+interfaces, so compatibility with other versions needs a call test.
+
+### Apple silicon
+
+Use macOS 14 or newer. Unzip the download and move **Voice Companion.app**
+to a stable location, such as `~/Applications`, before opening it. The app
+has no Dock icon; look for the floating pill at the top of the screen.
+
+The bundle is ad hoc signed, without Apple notarization. If macOS blocks a
+copy you trust, try opening it once, then use **System Settings → Privacy &
+Security → Open Anyway**, following [Apple's instructions](https://support.apple.com/en-us/102445).
+Updates may require microphone permission again. Startup was tested on an
+M2 Air running macOS 26.5.2; physical microphone capture and playback remain
+unverified.
+
+If needed, install Codex with [Homebrew](https://formulae.brew.sh/cask/codex)
+using `brew install --cask codex`. Finder launches also search
+`/opt/homebrew/bin` and `/usr/local/bin`. For a custom CLI location, quit the
+app and launch it from its directory with the following command.
 
 ```sh
 command -v codex && open --env "PATH=$PATH" --env "COMPANION_CODEX=$(command -v codex)" "Voice Companion.app"
 ```
 
-This is an ad hoc signed development build. macOS may block downloaded copies or ask for microphone permission again after an update. You can build locally with the instructions below.
+### Windows x64
 
-## Try the Linux prototype
+Windows builds are unsigned and experimental. Extract the ZIP to a stable
+folder before running it. Windows may warn about an unknown publisher;
+only allow the copy if you trust its source. No administrator install is
+needed.
 
-Use an X11 desktop with PulseAudio or PipeWire's PulseAudio service and a working Vulkan driver. Sign in to the Codex CLI with ChatGPT. The tested version was 0.178.0. The companion rejects API-key accounts. Open a terminal in the directory containing the executable and run it.
+Install the native Windows Codex CLI using the link above. A WSL-only
+install is not sufficient. If `codex` resolves to an npm `codex.cmd`
+wrapper, locate its bundled native `codex.exe` and use that executable.
+In PowerShell, from the extracted folder:
+
+```powershell
+$env:COMPANION_CODEX = (Get-Command codex.exe -ErrorAction Stop).Source
+& $env:COMPANION_CODEX login status
+.\voice-companion.exe
+```
+
+If signed out, run `& $env:COMPANION_CODEX login` and choose ChatGPT. If
+`codex.exe` is elsewhere, set `COMPANION_CODEX` to its full path instead.
+Keep that setting in the terminal or launcher used to start the app.
+
+### Linux x64
+
+The unsigned Linux build is made on Ubuntu 24.04; other distributions are
+unverified. Use an X11 desktop with PulseAudio or PipeWire's PulseAudio
+service and a working Vulkan driver. From the download directory:
 
 ```sh
+tar xzf voice-companion-linux-x86_64.tar.gz
+cd voice-companion-linux-x86_64
 codex login status
 ./voice-companion
 ```
+
+The tar archive preserves the executable permission. If startup reports a
+missing shared library, `ldd ./voice-companion` identifies missing runtime
+libraries. `scripts/linux-deps` is for build hosts, not a client installer.
+
+### Check sign-in and devices
+
+1. Check `codex login status` in the same environment used to launch the
+   app. On Windows, use the native executable as shown above.
+2. Choose **Start voice** and grant microphone access if prompted. On a
+   Mac, check [Privacy & Security → Microphone](https://support.apple.com/guide/mac-help/control-access-to-the-microphone-on-mac-mchla1b1e1fe/mac)
+   for **Voice Companion**. On Windows, check [Settings → Privacy & security → Microphone](https://support.microsoft.com/en-us/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows)
+   and enable microphone access for desktop apps. On Linux, check your
+   desktop sound settings and the app's capture/playback routing.
+3. Wait for **Listening**, ask it to count to twenty and confirm that it
+   hears you and plays a response through the intended speaker. Toggle
+   microphone and speaker mute, unmute, then test **Interrupt**.
+4. Choose **End call** and check that the app releases both devices. Start
+   another call, then end it and choose **×** to quit. A floating pill alone
+   does not verify voice or sign-in.
+
+### Upgrade and roll back
+
+1. End the call and quit the old app with **×**. Extract the new download
+   into a separate folder.
+2. Before replacing anything, copy your current installation into a
+   backup folder labeled with its version. On macOS, use Finder to copy
+   the entire **Voice Companion.app** bundle; on Windows and Linux, keep
+   the entire extracted folder. Keep the backup outside the location you
+   will replace.
+3. Put the new executable or entire Mac bundle at the previous location.
+   Keep your launcher, `COMPANION_*` settings, any `CODEX_HOME` override,
+   Codex login/configuration, `companion_t3` registration and dedicated
+   Chromium profile. There is no profile migration or new LoRA login.
+   Do not delete or reinitialize the Codex or browser profile.
+4. Repeat the sign-in and device checks above, including microphone
+   permission on macOS, and the optional T3 check below if you use it.
+   Keep the backup until these checks pass.
+
+To roll back, end the call, quit the new app and move it aside. Restore
+the saved executable/folder or entire Mac bundle to its original location
+and relaunch it with the same settings. Repeat the device check; an ad hoc
+signed Mac copy may need permission again. This restores the client only;
+it cannot undo work already accepted by T3 or browser actions.
 
 ## Using the companion
 
@@ -59,7 +151,7 @@ The colored bars reflect activity inferred from transcript events. They are not 
 
 ## Connect tools
 
-Tool access is optional. Start the app from a terminal after choosing the services to connect. Quit any running copy first. On Linux run `./voice-companion` from that terminal. On macOS use `open --env COMPANION_CDP_PORT=9222 --env COMPANION_T3=1 "Voice Companion.app"` with just the options you want.
+Tool access is optional. Start the app from a terminal after choosing the services to connect. Quit any running copy first. On Linux run `./voice-companion` from that terminal. On macOS use `open --env COMPANION_CDP_PORT=9222 --env COMPANION_T3=1 "Voice Companion.app"` with just the options you want. In Windows PowerShell, set `$env:COMPANION_CDP_PORT = "9222"` or `$env:COMPANION_T3 = "1"` as needed before running `.\voice-companion.exe`.
 
 ### Chromium
 
@@ -81,10 +173,22 @@ Use the external MCP URL from T3 Code's sharing settings or `t3 mcp url`. In a t
 ```sh
 codex mcp add companion_t3 --url https://example.org/mcp
 codex mcp login companion_t3
-export COMPANION_T3=1
 ```
 
+Enable the connection when launching: `export COMPANION_T3=1` on Linux,
+`open --env COMPANION_T3=1 "Voice Companion.app"` from the app’s folder on macOS, or
+`$env:COMPANION_T3 = "1"` in Windows PowerShell. Keep an existing
+`companion_t3` registration when upgrading. On macOS, pass each extra setting such as `COMPANION_CODEX` or `COMPANION_T3_INBOX` with its own `--env` in the same `open` command.
+
 Choose read-only access to search and check status. Sending work also requires permission to start or steer threads. Registration is part of your Codex configuration and may make this server available to other Codex sessions. Remove it with `codex mcp remove companion_t3` when no longer needed.
+
+**Optional connection check:** In a call, ask it to find a disposable T3
+test thread and check its status. Confirm the selected destination. If
+your account permits sending work, request a harmless test message, inspect
+the displayed destination and exact text, then choose **Deny**. Check in
+T3 that no new turn was created. This tests read access and local approval
+without sending work. Use **Allow once** only for a request you intend to
+send; verify acceptance and the result in T3 separately.
 
 Try “Find the failed build tab”, “No, the other one”, then “Ask the CI thread to investigate that failure.” Check the destination and message in the expanded pill. **Deny** dismisses it. **Allow once** sends just that request. A new T3 thread starts in supervised mode. An existing thread keeps its own permissions. A send can steer current work or queue a turn. The companion follows the returned run and reports completion or a request for input. You can also ask it to monitor an existing active thread.
 
@@ -180,9 +284,12 @@ In a separate signed-in Linux exercise with synthetic audio and a simulated T3 i
 
 ## Download or publish a build
 
-Sign in to GitHub, open **Actions → Native builds**, choose a tag run, then download the artifact for your platform. The Mac ZIP is ad hoc signed. Linux and experimental Windows builds are unsigned. These are development builds. Windows requires a native Codex executable on PATH or in `COMPANION_CODEX`.
+See [Install a native build](#install-a-native-build) for downloads and
+platform checks. The artifacts are development builds with the names and
+layouts listed there; the workflow keeps the Mac ZIP and Linux tarball
+intact and wraps the Windows executable in a ZIP.
 
-Maintainers can build a reviewed commit by pushing its version tag. Commit the unused version in `Cargo.toml` and `Cargo.lock` first. Then run these commands in Bash.
+Maintainers can build a reviewed commit by pushing its version tag. Commit the unused version in `Cargo.toml` and `Cargo.lock` and increment `CFBundleVersion` in `scripts/bundle-mac` first. Then run these commands in Bash.
 
 ```sh
 package=$(cargo pkgid --locked)
