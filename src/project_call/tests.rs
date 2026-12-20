@@ -517,11 +517,12 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
         ),
         async {
             let prompt = prompts.recv().await.unwrap();
-            assert!(
-                prompt.details.contains("Check the radio.")
-                    && prompt.details.contains(BLUE_MISSION)
-                    && prompt.details.contains(BLUE_SHA)
-                    && prompt.details.contains("fiction-inbox")
+            // The native review wraps long tokens, including the SHA and mission URI.
+            assert_eq!(
+                prompt.details.replace('\n', ""),
+                format!(
+                    "Queue in the LoRA inbox \"fiction-inbox\"Check the radio.Atelier revision: {BLUE_SHA}LoRA follow-up for Atelier mission: {BLUE_MISSION}"
+                )
             );
             prompt.answer.send(true).await.unwrap();
         }
