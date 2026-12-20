@@ -554,7 +554,7 @@ fn local_live_question_answer(item: &Value, inbox: &str) -> bool {
         && item["visibility"] == "local"
         && item["sourceThreadId"] == inbox
         && item["createdBy"] == "user"
-        && item["creationSource"] == "web"
+        && matches!(item["creationSource"].as_str(), Some("web" | "mobile"))
         && item["senderThreadId"].is_null()
         && field(item, "runId").is_ok()
         && item["position"].as_u64().is_some()
@@ -750,6 +750,11 @@ mod inbox_tests {
             assert_eq!(check(&[legacy]), recent);
             assert_eq!(check(&[request.clone(), answer.clone()]), recent);
             assert_eq!(check(&[answer.clone(), request.clone()]), recent);
+            let mut mobile = answer.clone();
+            mobile["creationSource"] = json!("mobile");
+            assert_eq!(check(&[request.clone(), mobile.clone()]), recent);
+            mobile.as_object_mut().unwrap().remove("liveQuestionAnswer");
+            assert_eq!(check(&[request.clone(), mobile])["match"], "unknown");
             // T3 proves the relationship before truncating displayed text.
             // A long answer must not hide this run or an unrelated follow-up.
             let mut excerpt = answer.clone();
@@ -798,6 +803,7 @@ mod inbox_tests {
                 ("sourceThreadId", json!("other-inbox")),
                 ("createdBy", json!("agent")),
                 ("creationSource", json!("mcp")),
+                ("creationSource", json!("server")),
                 ("senderThreadId", json!("other-thread")),
                 ("runId", json!("")),
                 ("runId", json!(5)),
@@ -880,6 +886,9 @@ mod inbox_tests {
                             assert_eq!(args["limit"], 50);
                             assert_eq!(args["runLimit"], 50);
                             let mut answer = live_answer("x", 3);
+                            if project {
+                                answer["creationSource"] = json!("mobile");
+                            }
                             answer["requestId"] = json!("synthetic-question");
                             answer["responseMetadata"] = json!({"choice":"synthetic-choice"});
                             Ok(json!({"thread":{"threadId":"assistant-inbox"},

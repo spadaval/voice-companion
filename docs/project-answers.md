@@ -188,10 +188,10 @@ local grant. A changed branch or a GitHub outage cannot hide the inbox
 status. This check gives no source card or new authority to submit work.
 Public errors contain only fixed messages, never source bodies or configuration.
 
-When checking a follow-up, a local answer to a live question stays with the
-original request only when T3 proves that it answered after the prompt in the
-same run. T3 checks the stored records before shortening the displayed answer.
-A shortened prompt cannot identify a follow-up. Neither can an answer.
+A reply from the web or mobile client stays with the follow-up only when T3
+proves that it answered a live question after the prompt in the same run.
+T3 checks the stored records before shortening the displayed answer. A
+shortened prompt cannot identify a follow-up. Neither can an answer.
 A second request or steer, an older server without proof for the second input,
 or incomplete evidence leaves the status uncertain. Project status returns no
 inbox text, request identifiers or answer metadata. A completed run cannot
