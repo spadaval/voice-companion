@@ -338,8 +338,8 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
         let (text, state) =
             resolve(&access, &mut t3, &ui, Intent::Read(choice.clone()), None).await?;
         verify_reply(&text, &choice.name)?;
-        let (_, answer) = state.unwrap();
-        let card = Card::present(choice.clone(), answer.clone(), &sources)?;
+        let (_, answer) = state.unwrap().into_selection().unwrap();
+        let card = Card::present(Panel::Sources(choice.clone(), answer.clone()), &sources)?;
         let row = cards.recv().await?;
         assert_eq!(row.entries.len(), 4);
         assert!(card.open(&access, 4, &viewer()).await.is_err());
@@ -366,7 +366,8 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                     .unwrap();
             }
         );
-        assert!(denied?.0.contains("Nothing was sent"));
+        let (speech, panel) = denied?;
+        assert!(speech.contains("Nothing was sent") && panel.is_none());
         let (result, _) = tokio::join!(
             resolve(
                 &access,
@@ -381,7 +382,13 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
                 prompt.answer.send(true).await.unwrap();
             }
         );
-        assert!(result?.1.is_none());
+        assert!(matches!(
+            result?.1,
+            Some(Panel::Receipt {
+                outcome: Receipt::DeliveryUnconfirmed,
+                ..
+            })
+        ));
         assert!(card.open(&access, 2, &viewer()).await.is_err());
     }
     assert!(sent.lock().unwrap().is_empty());
@@ -394,7 +401,7 @@ async fn closing_the_source_card_is_not_a_call_failure() -> Result<()> {
     let choice = access.list().remove(0);
     let answer = access.answer(&choice.handle).await?;
     let (output, rows) = async_channel::bounded(1);
-    let card = Card::present(choice, answer, &output)?;
+    let card = Card::present(Panel::Sources(choice, answer), &output)?;
     let (_jobs, requests) = async_channel::bounded(1);
     rows.recv().await?.open.close();
     assert!(matches!(
@@ -429,8 +436,198 @@ async fn a_missing_inbox_or_an_old_status_does_not_create_a_send_selection() -> 
         None,
     )
     .await?;
-    assert!(reply.contains("completed") && card.is_none() && prompts.is_empty());
+    assert!(reply.contains("completed") && prompts.is_empty());
+    assert!(matches!(
+        card,
+        Some(Panel::Receipt {
+            outcome: Receipt::Completed,
+            ..
+        })
+    ));
     assert!(!reply.contains(BLUE_SHA) && !reply.contains("blue-run"));
+    Ok(())
+}
+
+#[test]
+fn receipt_labels_cannot_copy_server_text_or_overclaim_delivery() {
+    for (status, expected) in [
+        ("running", Receipt::Running),
+        ("waiting", Receipt::Waiting),
+        ("completed", Receipt::Completed),
+        ("failed", Receipt::Failed),
+        ("cancelled", Receipt::Cancelled),
+        ("interrupted", Receipt::Interrupted),
+    ] {
+        let receipt = Receipt::status(&json!({"match":"recent","status":status,"text":"CANARY"}));
+        assert_eq!(receipt, expected);
+        assert_eq!(receipt.heading(), format!("Recent run · {status}"));
+        assert_eq!(
+            receipt.detail(),
+            "Run state only. Check the inbox for results."
+        );
+    }
+    for value in [
+        json!({}),
+        json!({"match":"unknown","status":"completed"}),
+        json!({"match":"recent","status":"CANARY"}),
+        json!({"match":"recent","status":"queued"}),
+    ] {
+        assert_eq!(Receipt::status(&value), Receipt::StatusUnconfirmed);
+    }
+    assert_eq!(
+        Receipt::status(&json!({"match":"multiple","text":"CANARY"})),
+        Receipt::MultipleMatches
+    );
+    for value in [
+        json!({}),
+        json!({"accepted":false,"delivery":"queued"}),
+        json!({"accepted":true,"delivery":"completed"}),
+        json!({"accepted":true,"delivery":"CANARY"}),
+    ] {
+        assert_eq!(Receipt::delivery(&value), Receipt::DeliveryUnconfirmed);
+    }
+    assert_eq!(
+        Receipt::delivery(&json!({"accepted":true,"delivery":"started"})),
+        Receipt::AcceptedStarted
+    );
+}
+
+#[tokio::test]
+async fn native_receipts_replace_sources_without_selecting_another_send_or_changing_speech()
+-> Result<()> {
+    let (_dir, access) = fixture();
+    let choice = access.list().remove(1);
+    let answer = access.answer(&choice.handle).await?;
+    let (ui, prompts) = async_channel::unbounded();
+    let (output, rows) = async_channel::unbounded();
+    let source = Card::present(Panel::Sources(choice.clone(), answer), &output)?;
+    let stale_source = rows.recv().await?;
+    // This is the same consume-and-close operation used before classification.
+    let previous = source.into_selection();
+    assert!(stale_source.open.is_closed() && stale_source.opened.is_closed());
+    let sent = Dispatches::default();
+    let mut t3 = bridge(&sent);
+    let (result, _) = tokio::join!(
+        resolve(
+            &access,
+            &mut t3,
+            &ui,
+            Intent::Queue("Check the radio.".into()),
+            previous
+        ),
+        async {
+            let prompt = prompts.recv().await.unwrap();
+            assert!(
+                prompt.details.contains("Check the radio.")
+                    && prompt.details.contains(BLUE_MISSION)
+                    && prompt.details.contains(BLUE_SHA)
+                    && prompt.details.contains("fiction-inbox")
+            );
+            prompt.answer.send(true).await.unwrap();
+        }
+    );
+    let (speech, panel) = result?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&speech)?,
+        json!({
+            "project":"Blue Ferry", "inbox":{"accepted":true,"delivery":"queued"},
+            "scope":"Accepted only. Check the result from the original inbox."
+        })
+    );
+    let receipt = Card::present(panel.context("Missing receipt")?, &output)?;
+    let accepted = rows.recv().await?;
+    assert_eq!(accepted.name, "Blue Ferry");
+    assert_eq!(accepted.receipt, Some(Receipt::AcceptedQueued));
+    assert!(accepted.entries.is_empty());
+    assert!(receipt.open(&access, 0, &viewer()).await.is_err());
+    // Even before an old queued UI event is consumed, it loses its lifetime.
+    let selected = receipt.into_selection();
+    assert!(selected.is_none() && accepted.open.is_closed() && accepted.opened.is_closed());
+    let new_write =
+        json!({"intent":{"name":"project_follow_up","handle":choice.handle,"message":"Again"}});
+    assert!(choose(&new_write.to_string(), &access.list(), None, true).is_err());
+    assert!(
+        !selection_schema(&access.list(), None, true)
+            .to_string()
+            .contains("project_follow_up")
+    );
+
+    // A fresh call does not need a prior selection to display verified status.
+    let (speech, panel) = resolve(
+        &access,
+        &mut bridge(&sent),
+        &ui,
+        Intent::Status(choice),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&speech)?,
+        json!({
+            "project":"Blue Ferry", "inbox":{"match":"recent","status":"completed"},
+            "scope":"A recent inbox run for this mission. It cannot prove a real-world result. Unknown or multiple matches require checking the original inbox."
+        })
+    );
+    let status = Card::present(panel.context("Missing status")?, &output)?;
+    let completed = rows.recv().await?;
+    assert_eq!(completed.receipt, Some(Receipt::Completed));
+    assert!(completed.entries.is_empty() && prompts.is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    completed.open.close();
+    let (_jobs, requests) = async_channel::bounded(1);
+    assert!(matches!(
+        next(&requests, Some(&status)).await?,
+        Action::Dismiss
+    ));
+    drop(status);
+    assert!(completed.opened.is_closed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_send_reply_shows_only_an_unconfirmed_receipt_and_is_never_retried() -> Result<()> {
+    let (_dir, access) = fixture();
+    let choice = access.list().remove(1);
+    let answer = access.answer(&choice.handle).await?;
+    let calls = Arc::new(Mutex::new(0));
+    let count = calls.clone();
+    let mut t3 = T3::fictional(Box::new(move |name, _| {
+        assert_eq!(name, "t3_thread_send");
+        *count.lock().unwrap() += 1;
+        bail!("CANARY lost transport reply")
+    }));
+    let (ui, prompts) = async_channel::unbounded();
+    let (result, _) = tokio::join!(
+        resolve(
+            &access,
+            &mut t3,
+            &ui,
+            Intent::Queue("Check the radio.".into()),
+            Some((choice, answer))
+        ),
+        async {
+            prompts
+                .recv()
+                .await
+                .unwrap()
+                .answer
+                .send(true)
+                .await
+                .unwrap();
+        }
+    );
+    let (speech, panel) = result?;
+    assert_eq!(speech, UNCERTAIN);
+    let panel = panel.context("Missing unconfirmed receipt")?;
+    assert!(matches!(
+        &panel,
+        Panel::Receipt {
+            outcome: Receipt::DeliveryUnconfirmed,
+            ..
+        }
+    ));
+    assert!(panel.into_selection().is_none());
+    assert_eq!(*calls.lock().unwrap(), 1);
     Ok(())
 }
 
@@ -585,6 +782,14 @@ async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
                     receipt["inbox"]["accepted"] == true && receipt["project"] == "Blue Ferry",
                     "Handoff unconfirmed"
                 );
+                let card = cards.try_recv()?;
+                ensure!(
+                    card.name == "Blue Ferry"
+                        && card.entries.is_empty()
+                        && card.receipt == Some(Receipt::AcceptedQueued),
+                    "Missing native delivery receipt"
+                );
+                prior = Some(card);
             }
             let before = live.heard();
             live.reply(&request, &text)?;

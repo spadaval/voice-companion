@@ -179,6 +179,16 @@ send it. A later project call can check the inbox status for that mission.
 An uncertain acceptance needs a check in the original inbox before you
 send anything again.
 
+After an accepted send, the pill shows the project and **Accepted · queued**
+or **Accepted · started**. This confirms delivery only. Asking about a past
+follow-up shows its verified recent run state, such as **Recent run · completed**;
+it does not prove the task's real-world result. If delivery or status is
+unconfirmed, check the original inbox. The app never retries a send.
+
+Use **Dismiss** to hide the receipt. A new request, reset, ended call or revoked
+project grant clears it too. Receipts last only for this call. Request a fresh
+project update before proposing another send; it still needs **Allow once**.
+
 ### Chromium
 
 Start Chromium or Chrome with a dedicated profile and loopback debugging. For example, on Linux run

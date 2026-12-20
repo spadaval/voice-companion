@@ -147,7 +147,11 @@ impl Pill {
         let height = if self.approval.is_some() {
             350.
         } else if self.sources_live() {
-            320.
+            if self.sources.as_ref().unwrap().sources.receipt.is_some() {
+                186.
+            } else {
+                320.
+            }
         } else {
             58.
         };
@@ -171,7 +175,11 @@ impl Pill {
             return;
         }
         let card = self.sources.as_mut().unwrap();
-        if !Arc::ptr_eq(&card.id, id) || card.pending || index >= card.sources.entries.len() {
+        if !Arc::ptr_eq(&card.id, id)
+            || card.sources.receipt.is_some()
+            || card.pending
+            || index >= card.sources.entries.len()
+        {
             return;
         }
         if card.sources.open.try_send(index).is_err() {
@@ -566,6 +574,73 @@ impl Render for Pill {
                             .child(decision("Allow once", true)),
                     ),
             );
+        } else if let Some(card) = self
+            .sources
+            .as_ref()
+            .filter(|card| self.sources_live() && card.sources.receipt.is_some())
+        {
+            let outcome = card.sources.receipt.unwrap();
+            let id = card.id.clone();
+            layout = layout.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded_xl()
+                    .bg(rgb(INK))
+                    .p_3()
+                    .gap_2()
+                    .text_color(rgb(0xf4f6fb))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(card.sources.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("dismiss-project-receipt")
+                                    .flex_none()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_md()
+                                    .bg(rgb(0x252c33))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x414952)))
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(move |pill, _, window, cx| {
+                                        if pill
+                                            .sources
+                                            .as_ref()
+                                            .is_some_and(|card| Arc::ptr_eq(&card.id, &id))
+                                        {
+                                            pill.clear_sources();
+                                            pill.resize(window);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MINT))
+                            .child(outcome.heading()),
+                    )
+                    .child(div().text_color(rgb(0xb0bcc6)).child(outcome.detail())),
+            );
         } else if let Some(card) = self.sources.as_ref().filter(|_| self.sources_live()) {
             let revision = card
                 .sources
@@ -585,6 +660,7 @@ impl Render for Pill {
                     .gap_2()
                     .text_color(rgb(0xf4f6fb))
                     .text_size(px(12.))
+                    .line_height(px(16.))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -614,7 +690,7 @@ impl Render for Pill {
                                         .flex_none()
                                         .rounded_md()
                                         .px_2()
-                                        .py_1()
+                                        .py(px(2.))
                                         .bg(rgb(0x252c33))
                                         .text_color(rgb(if card.pending { 0xb0bcc6 } else { MINT }))
                                         .child(div().font_weight(FontWeight::SEMIBOLD).child(label))

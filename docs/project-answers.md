@@ -201,6 +201,11 @@ Worker-selected URLs, paths, repository keys and branches are never accepted.
 Checking a past follow-up resolves its mission address from the current
 local grant. A changed branch or a GitHub outage cannot hide the inbox
 status. This check gives no source card or new authority to submit work.
+The native pill instead shows a call-local receipt with the authorized display
+name and fixed delivery or run-state labels. It copies no inbox text or IDs.
+Its lifetime uses the same channels as source cards, closes on replacement or
+call teardown, and never retains a selection for another write. Dismiss closes
+it locally. Speech receives the same sanitized reply as before.
 Public errors contain only fixed messages, never source bodies or configuration.
 
 A reply from the web or mobile client stays with the follow-up only when T3

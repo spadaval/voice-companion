@@ -17,39 +17,133 @@ use url::Url;
 pub struct Sources {
     pub name: String,
     pub entries: Vec<LocalSource>,
+    pub receipt: Option<Receipt>,
     pub open: Sender<usize>,
     pub opened: Receiver<Result<String, ()>>,
 }
 
+// Only fixed labels from validated, sanitized inbox results reach the panel.
+// Receipts contain no request text, locators or authority for another send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    AcceptedQueued,
+    AcceptedStarted,
+    DeliveryUnconfirmed,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+    StatusUnconfirmed,
+    MultipleMatches,
+}
+
+impl Receipt {
+    fn delivery(value: &Value) -> Self {
+        match (value["accepted"].as_bool(), value["delivery"].as_str()) {
+            (Some(true), Some("queued")) => Self::AcceptedQueued,
+            (Some(true), Some("started")) => Self::AcceptedStarted,
+            _ => Self::DeliveryUnconfirmed,
+        }
+    }
+
+    fn status(value: &Value) -> Self {
+        match (value["match"].as_str(), value["status"].as_str()) {
+            (Some("recent"), Some("running")) => Self::Running,
+            (Some("recent"), Some("waiting")) => Self::Waiting,
+            (Some("recent"), Some("completed")) => Self::Completed,
+            (Some("recent"), Some("failed")) => Self::Failed,
+            (Some("recent"), Some("cancelled")) => Self::Cancelled,
+            (Some("recent"), Some("interrupted")) => Self::Interrupted,
+            (Some("multiple"), _) => Self::MultipleMatches,
+            _ => Self::StatusUnconfirmed,
+        }
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::AcceptedQueued => "Accepted · queued",
+            Self::AcceptedStarted => "Accepted · started",
+            Self::DeliveryUnconfirmed => "Delivery unconfirmed",
+            Self::Running => "Recent run · running",
+            Self::Waiting => "Recent run · waiting",
+            Self::Completed => "Recent run · completed",
+            Self::Failed => "Recent run · failed",
+            Self::Cancelled => "Recent run · cancelled",
+            Self::Interrupted => "Recent run · interrupted",
+            Self::StatusUnconfirmed => "Status unconfirmed",
+            Self::MultipleMatches => "Multiple matching requests",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::AcceptedQueued | Self::AcceptedStarted => {
+                "Delivery only. Check the inbox for results."
+            }
+            Self::DeliveryUnconfirmed => "Check the original inbox before asking again.",
+            Self::StatusUnconfirmed | Self::MultipleMatches => "Check the original inbox.",
+            _ => "Run state only. Check the inbox for results.",
+        }
+    }
+}
+
+enum Panel {
+    Sources(ProjectChoice, ProjectAnswer),
+    Receipt { name: String, outcome: Receipt },
+}
+
+impl Panel {
+    fn into_selection(self) -> Option<(ProjectChoice, ProjectAnswer)> {
+        match self {
+            Self::Sources(choice, answer) => Some((choice, answer)),
+            Self::Receipt { .. } => None,
+        }
+    }
+}
+
 struct Card {
-    choice: ProjectChoice,
-    answer: ProjectAnswer,
+    panel: Panel,
     requests: Receiver<usize>,
     responses: Sender<Result<String, ()>>,
 }
 
 impl Card {
-    fn present(choice: ProjectChoice, answer: ProjectAnswer, ui: &Sender<Sources>) -> Result<Self> {
+    fn into_selection(self) -> Option<(ProjectChoice, ProjectAnswer)> {
+        // Drop both lifetime channels here, including for a receipt that has
+        // no selection. A queued UI event can then only see a closed card.
+        self.panel.into_selection()
+    }
+
+    fn present(panel: Panel, ui: &Sender<Sources>) -> Result<Self> {
         let (open, requests) = async_channel::bounded(1);
         let (responses, opened) = async_channel::bounded(1);
+        let (name, entries, receipt) = match &panel {
+            Panel::Sources(choice, answer) => (choice.name.clone(), answer.local_sources(), None),
+            Panel::Receipt { name, outcome } => (name.clone(), vec![], Some(*outcome)),
+        };
         ui.try_send(Sources {
-            name: choice.name.clone(),
-            entries: answer.local_sources(),
+            name,
+            entries,
+            receipt,
             open,
             opened,
         })
         .map_err(|_| anyhow::anyhow!("Source window closed"))?;
         Ok(Self {
-            choice,
-            answer,
+            panel,
             requests,
             responses,
         })
     }
     async fn open(&self, access: &Projects, index: usize, viewer: &Viewer) -> Result<String> {
-        let entries = self.answer.local_sources();
+        let Panel::Sources(_, answer) = &self.panel else {
+            bail!("Receipts have no sources");
+        };
+        let entries = answer.local_sources();
         let entry = entries.get(index).context("Unknown source")?;
-        let public = access.open_source(&self.answer, &entry.handle).await?;
+        let public = access.open_source(answer, &entry.handle).await?;
         match viewer {
             Viewer::GitHub => Ok(public),
             Viewer::Atelier { origin, machine } => citation_url(origin, machine, entry),
@@ -343,6 +437,7 @@ const UNCERTAIN: &str =
     "No new acceptance confirmed. Check the original inbox before asking again.";
 const CHOOSE: &str =
     "Ask the user to name a project for a current update before requesting a follow-up.";
+const STATUS_UNAVAILABLE: &str = "Could not verify the inbox result. Check the original inbox.";
 
 async fn resolve(
     access: &Projects,
@@ -350,7 +445,7 @@ async fn resolve(
     ui: &Sender<Approval>,
     intent: Intent,
     previous: Option<(ProjectChoice, ProjectAnswer)>,
-) -> Result<(String, Option<(ProjectChoice, ProjectAnswer)>)> {
+) -> Result<(String, Option<Panel>)> {
     match intent {
         Intent::Clarify => Ok((CHOOSE.into(), None)),
         Intent::NoInbox => Ok((
@@ -372,7 +467,7 @@ async fn resolve(
                     .context("Invalid passage")?
                     .remove("source_handle");
             }
-            Ok((speech.to_string(), Some((choice, answer))))
+            Ok((speech.to_string(), Some(Panel::Sources(choice, answer))))
         }
         Intent::Status(choice) => {
             let address = access.authorized_mission(&choice.handle)?;
@@ -381,9 +476,16 @@ async fn resolve(
                 address == access.authorized_mission(&choice.handle)?,
                 "Access changed"
             );
+            let outcome = Receipt::status(&status);
             let result = json!({"project":choice.name,"inbox":status,
                 "scope":"A recent inbox run for this mission. It cannot prove a real-world result. Unknown or multiple matches require checking the original inbox."});
-            Ok((result.to_string(), None))
+            Ok((
+                result.to_string(),
+                Some(Panel::Receipt {
+                    name: choice.name,
+                    outcome,
+                }),
+            ))
         }
         Intent::Queue(message) => {
             let (choice, answer) = previous.context("Missing project")?;
@@ -398,16 +500,25 @@ async fn resolve(
                 .await;
             // Even an ambiguous reply consumes the opportunity to submit. A
             // later send requires a fresh selection and another local click.
-            let message = match receipt {
-                Ok(receipt) => json!({"project":choice.name,"inbox":receipt,
+            let (message, outcome) = match receipt {
+                Ok(receipt) => (
+                    json!({"project":choice.name,"inbox":receipt,
                 "scope":"Accepted only. Check the result from the original inbox."})
-                .to_string(),
+                    .to_string(),
+                    Some(Receipt::delivery(&receipt)),
+                ),
                 Err(e) if e.is::<crate::t3::NotApproved>() => {
-                    "No approval was given. Nothing was sent.".into()
+                    ("No approval was given. Nothing was sent.".into(), None)
                 }
-                Err(_) => UNCERTAIN.into(),
+                Err(_) => (UNCERTAIN.into(), Some(Receipt::DeliveryUnconfirmed)),
             };
-            Ok((message, None))
+            Ok((
+                message,
+                outcome.map(|outcome| Panel::Receipt {
+                    name: choice.name,
+                    outcome,
+                }),
+            ))
         }
     }
 }
@@ -452,7 +563,7 @@ async fn serve(
         };
         // Close the old card before waiting on a correction or showing an
         // approval. It cannot open a citation from the previous selection.
-        let prior = card.take().map(|c| (c.choice, c.answer));
+        let prior = card.take().and_then(Card::into_selection);
         let choices = access.list();
         ensure!(!choices.is_empty(), "Project access changed");
         let selected = prior.as_ref().map(|(c, _)| c.handle.as_str());
@@ -465,6 +576,17 @@ async fn serve(
             Ok(Ok(intent)) => {
                 let writing = matches!(intent, Intent::Queue(_));
                 let status = matches!(intent, Intent::Status(_));
+                let fallback = match &intent {
+                    Intent::Queue(_) => prior.as_ref().map(|(choice, _)| Panel::Receipt {
+                        name: choice.name.clone(),
+                        outcome: Receipt::DeliveryUnconfirmed,
+                    }),
+                    Intent::Status(choice) => Some(Panel::Receipt {
+                        name: choice.name.clone(),
+                        outcome: Receipt::StatusUnconfirmed,
+                    }),
+                    _ => None,
+                };
                 let result = tokio::select! {
                     biased;
                     next=inbox.recv()=>{pending=Some(next?);continue},
@@ -472,21 +594,16 @@ async fn serve(
                 };
                 match result {
                     Ok(Ok(answer)) => answer,
-                    _ if writing => (UNCERTAIN.into(), None),
-                    _ if status => (
-                        "Could not verify the inbox result. Check the original inbox.".into(),
-                        None,
-                    ),
+                    _ if writing => (UNCERTAIN.into(), fallback),
+                    _ if status => (STATUS_UNAVAILABLE.into(), fallback),
                     _ => (CHECK_AGAIN.into(), None),
                 }
             }
             _ => (UNAVAILABLE.into(), None),
         };
         ensure!(!access.list().is_empty(), "Project access changed");
-        if let Some((choice, answer)) = new_card {
-            if !answer.local_sources().is_empty() {
-                card = Some(Card::present(choice, answer, &sources)?);
-            }
+        if let Some(panel) = new_card {
+            card = Some(Card::present(panel, &sources)?);
         }
         replies
             .try_send((request.id, message))
