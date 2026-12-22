@@ -412,6 +412,47 @@ async fn closing_the_source_card_is_not_a_call_failure() -> Result<()> {
         next(&requests, Some(&card)).await?,
         Action::Dismiss
     ));
+    assert!(card.into_selection().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spoken_receipt_requires_the_same_open_card() -> Result<()> {
+    let (ui, rows) = async_channel::unbounded();
+    for outcome in [
+        Receipt::AcceptedQueued,
+        Receipt::AcceptedStarted,
+        Receipt::DeliveryUnconfirmed,
+        Receipt::Completed,
+        Receipt::StatusUnconfirmed,
+    ] {
+        let card = Card::present(
+            Panel::Receipt {
+                name: "Not spoken".into(),
+                outcome,
+            },
+            &ui,
+        )?;
+        let row = rows.recv().await?;
+        let message = card.cue().unwrap().speak().unwrap();
+        assert!(message.contains(outcome.heading()) && message.contains(outcome.detail()));
+        assert!(!message.contains(&row.name));
+        let cue = card.cue().unwrap();
+        row.open.close();
+        assert!(cue.speak().is_none());
+        assert!(card.into_selection().is_none());
+    }
+    let card = Card::present(
+        Panel::Receipt {
+            name: "Closed".into(),
+            outcome: Receipt::Completed,
+        },
+        &ui,
+    )?;
+    let row = rows.recv().await?;
+    let cue = card.cue().unwrap();
+    drop(card);
+    assert!(row.open.is_closed() && cue.speak().is_none());
     Ok(())
 }
 
@@ -770,7 +811,7 @@ async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
     let t3 = bridge(&sent);
     let viewer = viewer();
     let (jobs, requests) = async_channel::bounded(1);
-    let (out, replies) = async_channel::bounded::<(String, String)>(1);
+    let (out, replies) = async_channel::bounded::<ProjectReply>(1);
     let (approvals, prompts) = async_channel::bounded::<Approval>(1);
     let (sources, cards) = async_channel::bounded::<Sources>(1);
     let drive = async {
@@ -824,7 +865,7 @@ async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
                 approval.answer.send(true).await?;
                 approved += 1;
             }
-            let (id, text) = tokio::select! {
+            let (id, text, cue) = tokio::select! {
                 r=replies.recv()=>r?,
                 _=prompts.recv()=>bail!("Unexpected approval"),
             };
@@ -869,15 +910,19 @@ async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
                 prior = Some(card);
             }
             let before = live.heard();
-            live.reply(&request, &text)?;
+            live.reply(&request, &text, cue)?;
             live.wait_heard(before, Duration::from_secs(20)).await?;
-            if step < 2 {
-                live.wait_for_pause(Duration::from_secs(25)).await?;
-                ensure!(
-                    live.queued() == 0,
-                    "Extra delegation without another phrase"
-                );
-            }
+            live.wait_for_pause(Duration::from_secs(25)).await?;
+            ensure!(
+                live.queued() == 0,
+                "Extra delegation without another phrase"
+            );
+            ensure!(
+                prior
+                    .as_ref()
+                    .is_some_and(|c| !c.open.is_closed() && !c.opened.is_closed()),
+                "Project card disappeared after the reply"
+            );
         }
         let signal = live.close().await?.non_silent_frames;
         ensure!(signal > 0, "No remote signal");

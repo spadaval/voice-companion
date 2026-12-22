@@ -15,7 +15,7 @@
 
 #![cfg(test)]
 
-use super::{Delegations, Event, negotiate, peer};
+use super::{Delegations, Event, Handoff, negotiate, peer};
 use crate::{codex::Server, jobs};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Receiver;
@@ -280,8 +280,22 @@ impl SyntheticCall {
         self.pending.len()
     }
 
-    pub(crate) fn reply(&mut self, request: &jobs::Request, text: &str) -> Result<()> {
+    pub(crate) fn reply(
+        &mut self,
+        request: &jobs::Request,
+        text: &str,
+        receipt: Option<crate::project_call::ReceiptCue>,
+    ) -> Result<()> {
         self.deadline(MAX_WAIT)?;
+        // As in call(), consume already queued input before handling the
+        // result. Never carry speech during an approval into the next job.
+        while let Ok(event) = self.events.try_recv() {
+            self.event(event)?;
+        }
+        ensure!(
+            self.pending.is_empty(),
+            "A new request superseded the synthetic answer"
+        );
         ensure!(
             self.awaiting.contains(&request.id),
             "Unknown or already answered synthetic request"
@@ -297,6 +311,7 @@ impl SyntheticCall {
             )
             .context("Synthetic reply failed")?;
         self.awaiting.remove(&request.id);
+        self.delegations.replied(receipt);
         Ok(())
     }
 
@@ -386,14 +401,22 @@ impl SyntheticCall {
                 Some("error" | "session.closed") => bail!("Synthetic live session failed"),
                 Some("input_transcript.added") => self.delegations.transcript(&value, true),
                 Some("delegation.created") => {
-                    let job = self.delegations.request(&value);
+                    let job = self.delegations.route(&value);
                     ensure!(
                         self.delegations.seen.len() <= MAX_REQUESTS,
                         "Too many synthetic requests"
                     );
-                    if let Some(request) = job {
-                        self.awaiting.insert(request.id.clone());
-                        self.pending.push_back(request);
+                    match job {
+                        Handoff::Dispatch(request) => {
+                            self.awaiting.insert(request.id.clone());
+                            self.pending.push_back(request);
+                        }
+                        Handoff::Acknowledge(reply) => {
+                            self.channel
+                                .send(&serde_json::to_vec(&reply)?, false)
+                                .context("Synthetic acknowledgement failed")?;
+                        }
+                        Handoff::Ignore => {}
                     }
                 }
                 _ => {}

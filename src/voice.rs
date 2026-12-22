@@ -457,14 +457,15 @@ impl Interrupt {
     }
 }
 
-// Live can issue another delegation with a fresh ID after we return a
-// project result. Sending that to the worker would cancel a pending review
-// or immediately replace its receipt. On the ordered channel, consume new
-// speech once. No transcript text is retained here.
+// Live can ask again under a new ID after receiving a result. It has no
+// turn key linking a delegation to input audio. Never run an unpaired
+// delegation later on the strength of unrelated speech.
 #[derive(Default)]
 struct ProjectSpeech {
     latest_ms: Option<u64>,
     fresh: bool,
+    answered: bool,
+    receipt: Option<crate::project_call::ReceiptCue>,
 }
 
 impl ProjectSpeech {
@@ -479,9 +480,15 @@ impl ProjectSpeech {
             return;
         }
         self.latest_ms = Some(start);
-        if listening {
-            self.fresh = true;
-        }
+        self.receipt = None;
+        self.fresh = listening;
+        self.answered = !listening;
+    }
+
+    fn reset(&mut self) {
+        self.receipt = None;
+        self.fresh = false;
+        self.answered = true;
     }
 }
 
@@ -495,6 +502,12 @@ fn has_word(event: &Value) -> bool {
 struct Delegations {
     seen: HashSet<String>,
     project: Option<ProjectSpeech>,
+}
+
+enum Handoff {
+    Dispatch(jobs::Request),
+    Acknowledge(Value),
+    Ignore,
 }
 
 impl Delegations {
@@ -511,18 +524,42 @@ impl Delegations {
         }
     }
 
-    fn request(&mut self, event: &Value) -> Option<jobs::Request> {
-        // Remember even a suppressed ID. Replaying it after a correction
-        // must not take the correction's place.
-        let job = jobs::Request::parse(event, &mut self.seen)?;
-        if self
-            .project
-            .as_mut()
-            .is_some_and(|s| !std::mem::take(&mut s.fresh))
-        {
-            return None;
+    fn pause(&mut self) {
+        if let Some(speech) = self.project.as_mut() {
+            speech.reset();
         }
-        Some(job)
+    }
+
+    fn replied(&mut self, receipt: Option<crate::project_call::ReceiptCue>) {
+        if let Some(speech) = self.project.as_mut() {
+            // A trailing fragment or approval discussion during this job
+            // cannot authorize a new handoff after the result. Already
+            // delivered corrections supersede the job before this point.
+            speech.fresh = false;
+            speech.receipt = receipt;
+            speech.answered = false;
+        }
+    }
+
+    fn route(&mut self, event: &Value) -> Handoff {
+        let Some(job) = jobs::Request::parse(event, &mut self.seen) else {
+            return Handoff::Ignore;
+        };
+        let Some(speech) = self.project.as_mut() else {
+            return Handoff::Dispatch(job);
+        };
+        if std::mem::take(&mut speech.fresh) {
+            return Handoff::Dispatch(job);
+        }
+        // A silent drop can leave Live waiting for this ID. Acknowledge
+        // at most once between inputs/results to avoid a feedback loop.
+        // Do not replace the current worker, selection or approval.
+        if std::mem::replace(&mut speech.answered, true) {
+            return Handoff::Ignore;
+        }
+        let message = speech.receipt.take().and_then(|cue| cue.speak())
+            .unwrap_or_else(|| "No new project action. If you meant to change the request, please say the change again.".to_owned());
+        Handoff::Acknowledge(jobs::append(&job.id, &message))
     }
 }
 
@@ -576,10 +613,12 @@ async fn call(
     let mut delegations = Delegations::new(state.project);
     let (submit, inbox) = async_channel::unbounded();
     let (replies, results) = async_channel::unbounded();
+    let (project_replies, project_results) = async_channel::unbounded();
+    let project_call = state.project;
     let worker = async move {
         match projects {
             Some((access, viewer)) => {
-                crate::project_call::run(access, viewer, inbox, replies, ui, sources).await
+                crate::project_call::run(access, viewer, inbox, project_replies, ui, sources).await
             }
             None => {
                 jobs::run(inbox, replies, ui).await;
@@ -596,9 +635,13 @@ async fn call(
         tokio::select! {
             biased;
             action = actions.recv() => match action.ok() {
-                Some(a @ (Action::Mic | Action::Speaker | Action::Resume)) => state.apply(a),
+                Some(a @ (Action::Mic | Action::Speaker | Action::Resume)) => {
+                    state.apply(a);
+                    if !state.controls.mic { delegations.pause(); }
+                },
                 Some(Action::Interrupt) if state.interrupted() => continue,
                 Some(Action::Interrupt) => {
+                    delegations.pause();
                     state.apply(Action::Interrupt);
                     // Stop the speaker before queuing anything for the server.
                     call.controls(state.effective_controls())?;
@@ -621,9 +664,16 @@ async fn call(
                     "session.context.appended" => interrupt.acknowledged(state, &v),
                     "session.closed" => bail!("Live session closed"),
                     "delegation.created" => {
-                        if let Some(request) = delegations.request(&v) {
-                            current = Some(request.id.clone());
-                            submit.try_send(request).map_err(|_|anyhow::anyhow!("Worker closed"))?;
+                        match delegations.route(&v) {
+                            Handoff::Dispatch(request) => {
+                                current = Some(request.id.clone());
+                                submit.try_send(request).map_err(|_|anyhow::anyhow!("Worker closed"))?;
+                            }
+                            Handoff::Acknowledge(answer) if !state.interrupted() => {
+                                call.channel.send(&serde_json::to_vec(&answer)?, false)
+                                    .context("Voice disconnected")?;
+                            }
+                            _ => (),
                         }
                     }
                     "input_transcript.added" | "output_transcript.added" => {
@@ -634,11 +684,15 @@ async fn call(
                     _ => (),
                 }
             },
-            reply = results.recv() => {
-                let (id,text) = reply?;
+            reply = async {
+                if project_call { project_results.recv().await }
+                else { results.recv().await.map(|(id,text)| (id,text,None)) }
+            } => {
+                let (id,text,receipt) = reply?;
                 if current.as_ref()==Some(&id) && !state.interrupted() {
                     call.channel.send(&serde_json::to_vec(&jobs::append(&id,&text))?,false)
                         .context("Voice disconnected")?;
+                    delegations.replied(receipt);
                 }
             }
             result = &mut worker => { result?; bail!("Worker closed") },
@@ -698,15 +752,93 @@ mod tests {
         json!({"type":"delegation.created","item":{"id":id,"content":"Check the radio."}})
     }
 
+    fn dispatch(jobs: &mut Delegations, id: &str) {
+        assert!(matches!(jobs.route(&delegation(id)), Handoff::Dispatch(job) if job.id==id));
+    }
+
+    fn acknowledgement(jobs: &mut Delegations, id: &str) -> Value {
+        let Handoff::Acknowledge(reply) = jobs.route(&delegation(id)) else {
+            panic!("Expected a single reply without dispatch");
+        };
+        assert_eq!(reply["type"], "delegation.context.append");
+        assert_eq!(reply["channel"], "speakable");
+        assert_eq!(reply["delegation_item_id"], id);
+        assert!(!reply.to_string().contains("Check the radio"));
+        reply
+    }
+
     #[test]
-    fn a_project_reply_cannot_replace_its_own_receipt_or_selection() {
+    fn an_unpaired_delegation_gets_a_reply_and_cannot_take_the_next_request() {
         let mut jobs = Delegations::new(true);
-        assert!(jobs.request(&delegation("initial-silence")).is_none());
+        let reply = acknowledgement(&mut jobs, "early");
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("again")
+        );
+        assert!(matches!(jobs.route(&delegation("extra")), Handoff::Ignore));
         jobs.transcript(&speech(120, "Blue"), true);
+        assert!(matches!(jobs.route(&delegation("early")), Handoff::Ignore));
+        assert!(matches!(
+            jobs.route(&json!({"item":{"id":"missing"}})),
+            Handoff::Ignore
+        ));
         jobs.transcript(&speech(190, "Ferry"), true);
-        assert_eq!(jobs.request(&delegation("first")).unwrap().id, "first");
-        // Two different Live IDs arrived without any intervening input.
-        assert!(jobs.request(&delegation("second")).is_none());
+        dispatch(&mut jobs, "first");
+        acknowledgement(&mut jobs, "before-reply");
+        assert!(matches!(jobs.route(&delegation("echo")), Handoff::Ignore));
+        // The user's correction reached us before the reply and still
+        // supersedes the worker even if it repeats the same name.
+        jobs.transcript(&speech(250, "Ferry"), true);
+        dispatch(&mut jobs, "corrected");
+    }
+
+    #[test]
+    fn speech_while_waiting_does_not_start_another_job_after_the_reply() {
+        for phrase in ["yes", "Check the radio.", "Which inbox?", "No, Blue Ferry"] {
+            let mut jobs = Delegations::new(true);
+            jobs.transcript(&speech(10, "Blue Ferry"), true);
+            dispatch(&mut jobs, "first");
+            jobs.transcript(&speech(20, phrase), true);
+            jobs.replied(None);
+            acknowledgement(&mut jobs, "after-result");
+            jobs.transcript(&speech(20, phrase), true);
+            assert!(matches!(jobs.route(&delegation("repeat")), Handoff::Ignore));
+            jobs.transcript(&speech(30, "No, Blue Ferry"), true);
+            dispatch(&mut jobs, "new-correction");
+        }
+    }
+
+    #[test]
+    fn an_extra_id_may_speak_a_visible_receipt_only_once() {
+        let mut jobs = Delegations::new(true);
+        for closed in [false, true] {
+            jobs.transcript(&speech(if closed { 20 } else { 10 }, "send"), true);
+            dispatch(&mut jobs, if closed { "request2" } else { "request1" });
+            let (cue, _card, view) = crate::project_call::test_receipt();
+            jobs.replied(Some(cue));
+            if closed {
+                view.opened.close();
+            }
+            let answer = acknowledgement(&mut jobs, if closed { "closed" } else { "extra" });
+            let text = answer["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text.contains("Accepted"), !closed);
+            assert!(!text.contains(&view.name));
+            assert!(matches!(
+                jobs.route(&delegation(if closed { "loop2" } else { "loop1" })),
+                Handoff::Ignore
+            ));
+            assert!(!view.open.is_closed());
+        }
+    }
+
+    #[test]
+    fn returned_speech_and_late_or_muted_input_cannot_restart_a_project_request() {
+        let mut jobs = Delegations::new(true);
+        jobs.transcript(&speech(190, "Ferry"), true);
+        dispatch(&mut jobs, "first");
+        jobs.replied(None);
         jobs.transcript(
             &json!({"type":"output_transcript.added","start_ms":290,"item":{"text":"Accepted"}}),
             true,
@@ -714,39 +846,33 @@ mod tests {
         jobs.transcript(&speech(111, "old"), true);
         jobs.transcript(&speech(190, "replayed"), true);
         jobs.transcript(&speech(322, "."), true);
-        jobs.transcript(&speech(360, "muted"), false);
-        jobs.transcript(&speech(360, "muted"), true);
         jobs.transcript(
             &json!({"type":"input_transcript.added","item":{"text":"no clock"}}),
             true,
         );
-        assert!(jobs.request(&delegation("third")).is_none());
-
-        // Genuine new speech may repeat exactly the same words. Stale IDs
-        // and malformed events cannot consume the new request.
-        jobs.transcript(&speech(400, "Ferry"), true);
-        assert!(jobs.request(&delegation("second")).is_none());
-        assert!(jobs.request(&json!({"item":{"id":"missing"}})).is_none());
-        assert_eq!(
-            jobs.request(&delegation("correction")).unwrap().id,
-            "correction"
-        );
-        assert!(jobs.request(&delegation("extra")).is_none());
-        jobs.transcript(&speech(430, "確認"), true);
-        assert!(jobs.request(&delegation("other")).is_some());
-        assert!(
-            Delegations::new(true)
-                .request(&delegation("reset"))
-                .is_none()
-        );
+        acknowledgement(&mut jobs, "after-result");
+        jobs.transcript(&speech(360, "muted"), false);
+        jobs.transcript(&speech(360, "muted"), true);
+        assert!(matches!(jobs.route(&delegation("third")), Handoff::Ignore));
+        jobs.transcript(&speech(390, "Ferry"), true);
+        jobs.pause();
+        assert!(matches!(
+            jobs.route(&delegation("interrupted")),
+            Handoff::Ignore
+        ));
+        jobs.transcript(&speech(420, "確認"), true);
+        dispatch(&mut jobs, "other");
+        acknowledgement(&mut Delegations::new(true), "reset");
     }
 
     #[test]
     fn ordinary_voice_keeps_id_based_dispatch() {
         let mut jobs = Delegations::new(false);
-        assert!(jobs.request(&delegation("one")).is_some());
-        assert!(jobs.request(&delegation("two")).is_some());
-        assert!(jobs.request(&delegation("one")).is_none());
+        dispatch(&mut jobs, "one");
+        jobs.pause();
+        jobs.replied(None);
+        dispatch(&mut jobs, "two");
+        assert!(matches!(jobs.route(&delegation("one")), Handoff::Ignore));
     }
 
     #[test]

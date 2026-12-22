@@ -154,13 +154,22 @@ multiple answers or an invalid selection cannot start an action. Ask for
 the update again if the source card is missing. Check the displayed
 destination and outgoing message before choosing **Allow once**.
 
-The voice service can send a second request with a different ID immediately
-after receiving a result. Projects voice accepts one request after new
-speech. It checks for a word or number with a later audio timestamp on the
-ordered input stream. Punctuation and returned speech do not count. A
-duplicate cannot replace the current result or approval. The check stores
-no transcript. If the input event never arrives or has no timestamp, say the
-request again. A correction can repeat a name and still replace the target.
+The voice service can ask again under a different ID after it receives a
+result. Projects voice sends a request to the worker only after a new
+timestamped word or number. A result clears any unused speech from that
+operation, including conversation during approval. The first extra request
+without fresh speech gets a spoken response on its own ID. An open receipt
+can supply its fixed status once. Otherwise LoRA asks you to repeat a
+change. Neither response calls a tool, accepts a prompt or resends work.
+Dismissing a receipt, muting the microphone or interrupting the call
+discards the reminder. The check stores no transcript.
+
+Speech chunks and requests have no shared turn identifier. A late word
+can count as new input, and a request arriving before its speech can be
+missed. Check the project and exact text on the pill. If a correction
+overlaps a reply or the wrong review stays open, choose **Deny** and say
+the correction again. Only the native click can approve the displayed
+request.
 
 ## Choose where to open sources
 

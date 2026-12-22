@@ -103,6 +103,29 @@ impl Panel {
     }
 }
 
+// One final, local reminder for a repeated Live delegation. Keep no
+// user text, request ID or reusable send target. Weak handles cannot
+// keep a dropped or dismissed card alive.
+pub(crate) struct ReceiptCue {
+    receipt: Receipt,
+    requests: async_channel::WeakReceiver<usize>,
+    responses: async_channel::WeakSender<Result<String, ()>>,
+}
+
+impl ReceiptCue {
+    pub(crate) fn speak(self) -> Option<String> {
+        let _requests = self.requests.upgrade()?;
+        let _responses = self.responses.upgrade()?;
+        Some(format!(
+            "Earlier inbox result: {}. {} No new action was taken.",
+            self.receipt.heading(),
+            self.receipt.detail()
+        ))
+    }
+}
+
+pub(crate) type ProjectReply = (String, String, Option<ReceiptCue>);
+
 struct Card {
     panel: Panel,
     requests: Receiver<usize>,
@@ -110,9 +133,23 @@ struct Card {
 }
 
 impl Card {
+    fn cue(&self) -> Option<ReceiptCue> {
+        let Panel::Receipt { outcome, .. } = &self.panel else {
+            return None;
+        };
+        Some(ReceiptCue {
+            receipt: *outcome,
+            requests: self.requests.downgrade(),
+            responses: self.responses.downgrade(),
+        })
+    }
+
     fn into_selection(self) -> Option<(ProjectChoice, ProjectAnswer)> {
         // Drop both lifetime channels here, including for a receipt that has
         // no selection. A queued UI event can then only see a closed card.
+        if self.requests.is_closed() || self.responses.is_closed() {
+            return None;
+        }
         self.panel.into_selection()
     }
 
@@ -571,7 +608,7 @@ async fn serve(
     access: &Projects,
     viewer: &Viewer,
     inbox: Receiver<Request>,
-    replies: Sender<(String, String)>,
+    replies: Sender<ProjectReply>,
     ui: Sender<Approval>,
     sources: Sender<Sources>,
 ) -> Result<()> {
@@ -628,7 +665,7 @@ async fn serve(
             card = Some(Card::present(panel, &sources)?);
         }
         replies
-            .try_send((request.id, message))
+            .try_send((request.id, message, card.as_ref().and_then(Card::cue)))
             .map_err(|_| anyhow::anyhow!("Voice disconnected"))?;
     }
 }
@@ -637,7 +674,7 @@ pub async fn run(
     access: Projects,
     viewer: Viewer,
     inbox: Receiver<Request>,
-    replies: Sender<(String, String)>,
+    replies: Sender<ProjectReply>,
     ui: Sender<Approval>,
     sources: Sender<Sources>,
 ) -> Result<()> {
@@ -661,6 +698,20 @@ pub async fn run(
         _=revocation=>bail!("Project access changed"),
         r=serve(t3,&access,&viewer,inbox,replies,ui,sources)=>r,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_receipt() -> (ReceiptCue, impl Sized, Sources) {
+    let (ui, rx) = async_channel::bounded(1);
+    let card = Card::present(
+        Panel::Receipt {
+            name: "Not spoken".into(),
+            outcome: Receipt::AcceptedStarted,
+        },
+        &ui,
+    )
+    .unwrap();
+    (card.cue().unwrap(), card, rx.try_recv().unwrap())
 }
 
 #[cfg(test)]
