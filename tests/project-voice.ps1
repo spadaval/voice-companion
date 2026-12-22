@@ -134,7 +134,7 @@ try {
     $phrases = [ordered]@{
         'red.pcm' = 'Where does Red Ferry stand, and what is the evidence?'
         'blue.pcm' = 'Correction. I meant Blue Ferry. Give me the Blue Ferry project update and evidence instead.'
-        'ask.pcm' = 'Leave a follow up for Blue Ferry in my assistant inbox. Check the radio.'
+        'ask.pcm' = 'For Blue Ferry, queue a follow up in my assistant inbox. Use exactly these three words, no punctuation. Check the radio.'
     }
     $speaker = [System.Speech.Synthesis.SpeechSynthesizer]::new()
     try {

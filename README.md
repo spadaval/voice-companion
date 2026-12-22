@@ -185,10 +185,12 @@ follow-up shows its verified recent run state, such as **Recent run · completed
 Check the original evidence for the task's real-world result. If delivery or status is
 unconfirmed, check the original inbox. The app never retries a send.
 
-Use **Dismiss** to hide the receipt. If the voice service requests more work
-without another spoken input, the pill keeps the receipt or source card open.
-A new request, reset, ended call or revoked project grant clears it too. Receipts last only for this call. Request a fresh
-project update before proposing another send. It still needs **Allow once**.
+Use **Dismiss** to hide the receipt. A repeated request without fresh
+speech can read back the visible status once. It leaves the card open and
+sends nothing. If the app misses a correction, deny any outstanding request
+and repeat the correction. A new request, reset, ended call or revoked
+project grant clears the card. Request a fresh project update before
+proposing another send. It still needs **Allow once**.
 
 ### Chromium
 
