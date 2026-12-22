@@ -174,7 +174,7 @@ fn reason(error: &anyhow::Error) -> &'static str {
         "Setup timed out",
         "Voice disconnected",
         "Check project access",
-        "Project access changed",
+        "Check COMPANION_PROJECTS",
         "Live session closed",
         "Track control failed",
         "Mic stop failed",
@@ -575,7 +575,7 @@ async fn call(
         Some((
             crate::project::Projects::from_env()
                 .context("Check COMPANION_PROJECTS")?
-                .context("COMPANION_PROJECTS is not set")?,
+                .context("Check COMPANION_PROJECTS")?,
             crate::project_call::Viewer::configured().context("Check project access")?,
         ))
     } else {

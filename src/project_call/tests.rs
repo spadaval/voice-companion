@@ -135,7 +135,7 @@ fn the_selector_can_only_propose_a_follow_up_for_the_open_card() {
             vec!["project_answer", "clarify", "project_status"],
         ),
         (
-            Some("revoked"),
+            Some("unknown"),
             true,
             vec!["project_answer", "clarify", "project_status"],
         ),

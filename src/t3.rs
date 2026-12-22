@@ -1090,7 +1090,7 @@ mod inbox_tests {
                 &mut dispatched,
                 async {
                     checked.fetch_add(1, Ordering::SeqCst);
-                    bail!("private grant/revision detail")
+                    bail!("private revision detail")
                 }
             ),
             async {
@@ -1106,13 +1106,13 @@ mod inbox_tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "Project revision changed");
         assert_eq!(checked.load(Ordering::SeqCst), 1);
-        // Losing the call during asynchronous grant revalidation cannot send.
+        // Losing the call during asynchronous revalidation cannot send.
         let (entered, waiting) = async_channel::bounded(1);
         {
             let pending = t3.queue_project(
                 PROJECT,
                 REVISION,
-                "Pending grant",
+                "Pending check",
                 &ui,
                 &mut dispatched,
                 async {

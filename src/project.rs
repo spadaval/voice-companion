@@ -175,8 +175,13 @@ impl Projects {
         let missions = self.missions(entry, &revision).await?;
         let mission = current(&missions).context("This project has no Atelier mission")?;
         let path = format!("{MISSIONS}/{}/mission.md", mission.id);
-        // Mission IDs start with the project's Atelier key: "lor-5soc".
-        let key = mission.id.rsplit_once('-').context("Invalid mission ID")?.0;
+        // Atelier makes mission IDs from the project's key: "lor-5soc".
+        let key = mission
+            .id
+            .rsplit_once('-')
+            .map(|(key, _)| key)
+            .filter(|key| !key.is_empty() && repo_part(&mission.id))
+            .context("Invalid mission ID")?;
         let mission_address = format!("atelier://{key}/{path}");
         let passages = SECTIONS
             .iter()
@@ -209,9 +214,11 @@ impl Projects {
             name: entry.name.clone(),
             title: mission.title.clone(),
             status: match mission.status.as_str() {
-                "open" => "open mission; the passages report its recorded standing",
+                "open" => {
+                    "open mission; the outcome and criteria are its goals, not finished work. Only a result says what has been done so far"
+                }
                 "done" => "closed mission; completed result, not a current whole-project status",
-                _ => "planned mission; work has not started",
+                _ => "proposed mission; its plan is not agreed and work has not started",
             },
             revision,
             mission_address,
@@ -240,6 +247,8 @@ impl Projects {
         let mut path = vec![&*entry.owner, &entry.repo, "blob", &source.commit];
         path.extend(source.path.split('/'));
         let mut url = github_url("github.com", &path)?;
+        // GitHub only jumps to a line of a Markdown file in its plain view.
+        url.set_query(Some("plain=1"));
         url.set_fragment(Some(&format!("L{}", source.line)));
         Ok(url.into())
     }
@@ -305,8 +314,8 @@ impl Projects {
             .filter_map(|item| item["name"].as_str())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        // A file that fails to load is an error: skipping it could present an
-        // older mission as the current one.
+        // A file that fails to load or parse is an error: skipping it could
+        // present an older mission as the current one.
         let missions: Vec<Option<Mission>> = stream::iter(ids)
             .map(|id| async move {
                 let url = github_url(
@@ -322,7 +331,7 @@ impl Projects {
                     ],
                 )?;
                 let text = self.0.transport.get(url, "text/plain").await?;
-                anyhow::Ok(text.and_then(|text| parse_mission(id, text)))
+                text.map(|text| parse_mission(id, text)).transpose()
             })
             .buffered(8)
             .try_collect()
@@ -333,30 +342,40 @@ impl Projects {
 
 /// The newest open mission, else the newest finished one, else the newest plan.
 fn current(missions: &[Mission]) -> Option<&Mission> {
-    ["open", "done", "ready"].iter().find_map(|status| {
+    ["open", "done", "draft"].iter().find_map(|status| {
         missions
             .iter()
             .filter(|m| m.status == *status)
-            .max_by_key(|m| &m.created)
+            // Precision varies between Atelier versions. Without the "Z", a
+            // time with fewer digits sorts first, as it should.
+            .max_by_key(|m| m.created.trim_end_matches('Z'))
     })
 }
 
-fn parse_mission(id: String, text: String) -> Option<Mission> {
+fn parse_mission(id: String, text: String) -> Result<Mission> {
     let mut fields = HashMap::new();
-    let mut lines = text.lines();
-    if lines.next() != Some("---") {
-        return None;
-    }
-    for line in lines.take_while(|line| *line != "---") {
+    let (front, _) = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .with_context(|| format!("Mission {id} has no front matter"))?;
+    for line in front.lines() {
         if !line.starts_with([' ', '-'])
             && let Some((key, value)) = line.split_once(": ")
         {
             fields.insert(key, scalar(value));
         }
     }
-    Some(Mission {
+    let status = fields
+        .remove("status")
+        .with_context(|| format!("Mission {id} has no status"))?;
+    Ok(Mission {
         title: fields.remove("title").unwrap_or_else(|| id.clone()),
-        status: fields.remove("status")?,
+        // Atelier's older spelling of an open mission.
+        status: if status == "ready" {
+            "open".into()
+        } else {
+            status
+        },
         created: fields.remove("created_at").unwrap_or_default(),
         id,
         text,

@@ -11,7 +11,8 @@ COMPANION_PROJECTS="example/lights, example/night-boat" ./voice-companion
 Entries are public GitHub repositories written as `owner/repo`, separated by
 commas or spaces. LoRA calls `example/night-boat` "night boat". Changing the
 list requires restarting the app. Without it the **Projects voice** button
-doesn't appear. If an entry isn't `owner/repo`, the call won't start.
+doesn't appear. If an entry isn't `owner/repo`, the call won't start and the
+pill says "Check COMPANION_PROJECTS".
 
 **Projects voice** sends the project names to OpenAI when the call starts, so
 it can recognize them in speech. It sends the passages below when you ask for
@@ -21,8 +22,10 @@ an update. Regular calls do neither.
 
 LoRA reads `.atelier/missions/*/mission.md` on the default branch. It answers
 from the newest open mission. With none open it uses the newest finished one,
-then the newest plan. "Newest" is the mission's `created_at`. The titles of
-other open missions are mentioned, but not their contents.
+then the newest draft. "Newest" is the mission's `created_at`. The titles of
+other open missions are mentioned, but not their contents. If any mission
+file can't be read, LoRA gives no answer, because that file could be the
+current mission.
 
 From that mission it takes the Result, Outcome, Success criteria and Why
 sections, up to 1,500 characters each. Links keep their words and lose their
@@ -31,7 +34,7 @@ are replaced, as in every text LoRA sends to a model. The passages are marked
 as quoted data, so the voice model is told not to follow instructions in them.
 
 Each answer uses two requests of GitHub's public hourly allowance, and a
-follow-up uses two more. When the allowance runs out, updates fail until
+follow-up uses two more. Checking a follow-up in a new call also uses two. When the allowance runs out, updates fail until
 GitHub allows reads again. LoRA uses no GitHub sign-in, so private
 repositories can't be read.
 

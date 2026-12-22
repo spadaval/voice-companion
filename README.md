@@ -126,6 +126,9 @@ libraries. `scripts/linux-deps` is for build hosts, not a client installer.
    Codex login/configuration, `companion_t3` registration and dedicated
    Chromium profile. There is no profile migration or new LoRA login.
    Do not delete or reinitialize the Codex or browser profile.
+   If `COMPANION_PROJECTS` holds a file path, replace it with a list of
+   repositories, as described in [Ask LoRA where a project
+   stands](docs/project-answers.md). The file is no longer used.
 4. Repeat the sign-in and device checks above, including microphone
    permission on macOS, and the optional T3 check below if you use it.
    Keep the backup until these checks pass.

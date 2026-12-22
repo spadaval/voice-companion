@@ -76,11 +76,63 @@ async fn without_an_open_mission_the_newest_finished_one_answers() {
     let files = json!({
         path("sea-one1"): mission("sea-one1", "done", "2026-01-01T00:00:00Z", "## Result\n\nFirst.\n"),
         path("sea-two2"): mission("sea-two2", "done", "2026-02-01T00:00:00Z", "## Result\n\nSecond.\n"),
-        path("sea-plan"): mission("sea-plan", "ready", "2026-03-01T00:00:00Z", "## Why\n\nLater.\n"),
+        path("sea-plan"): mission("sea-plan", "draft", "2026-03-01T00:00:00Z", "## Why\n\nLater.\n"),
     });
     let speech = read(&blue(files)).await.unwrap().speech_json();
     assert_eq!(speech["passages"][0]["untrusted_excerpt"], "Second.");
     assert!(read(&blue(json!({}))).await.is_err());
+    let files = json!({
+        path("sea-plan"): mission("sea-plan", "draft", "2026-03-01T00:00:00Z", "## Why\n\nLater.\n"),
+    });
+    let speech = read(&blue(files)).await.unwrap().speech_json();
+    assert!(
+        speech["mission_status"]
+            .as_str()
+            .unwrap()
+            .starts_with("proposed")
+    );
+}
+
+#[tokio::test]
+async fn older_atelier_records_are_ranked_like_new_ones() {
+    let path = |id: &str| format!(".atelier/missions/{id}/mission.md");
+    let files = json!({
+        path("sea-aaaa"): mission("sea-aaaa", "ready", "2026-03-01T00:00:00.258670300Z", "## Why\n\nLast.\n"),
+        path("sea-bbbb"): mission("sea-bbbb", "open", "2026-03-01T00:00:00.258Z", "## Why\n\nFirst.\n"),
+        path("sea-cccc"): mission("sea-cccc", "done", "2026-04-01T00:00:00Z", "## Why\n\nDone.\n"),
+    });
+    let speech = read(&blue(files)).await.unwrap().speech_json();
+    assert_eq!(speech["passages"][0]["untrusted_excerpt"], "Last.");
+    assert_eq!(
+        speech["other_open_missions"],
+        json!(["Mission sea-bbbb: it's a drill"])
+    );
+    assert!(
+        speech["mission_status"]
+            .as_str()
+            .unwrap()
+            .starts_with("open")
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_mission_is_an_error_not_an_older_answer() {
+    let path = |id: &str| format!(".atelier/missions/{id}/mission.md");
+    for broken in [
+        "No front matter.\n",
+        "---\ntitle: Never closed\n\n## Result\n\nstatus: done\n",
+        "---\ntitle: No status\n---\n\n## Result\n\nDone.\n",
+    ] {
+        let files = json!({
+            path("sea-old1"): mission("sea-old1", "open", "2026-01-01T00:00:00Z", "## Why\n\nOld.\n"),
+            path("sea-new1"): broken,
+        });
+        assert!(read(&blue(files)).await.is_err(), "{broken}");
+    }
+    let files = json!({
+        path("-sea"): mission("-sea", "open", "2026-01-01T00:00:00Z", "## Why\n\nOdd.\n"),
+    });
+    assert!(read(&blue(files)).await.is_err());
 }
 
 #[test]
@@ -109,7 +161,7 @@ async fn a_moved_branch_stops_a_follow_up_and_an_outage_keeps_the_last_mission()
     assert_eq!(
         projects.source_url(&answer, 0).unwrap(),
         format!(
-            "https://github.com/example/Blue-Ferry/blob/{}/.atelier/missions/blue-ab12/mission.md#L21",
+            "https://github.com/example/Blue-Ferry/blob/{}/.atelier/missions/blue-ab12/mission.md?plain=1#L21",
             answer.revision
         )
     );

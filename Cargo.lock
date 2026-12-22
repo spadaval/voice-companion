@@ -5909,7 +5909,6 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui_platform",
- "libc",
  "libwebrtc",
  "regex",
  "reqwest",

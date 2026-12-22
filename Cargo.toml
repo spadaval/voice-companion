@@ -21,8 +21,5 @@ uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "process", "sync", "macros"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [profile.dev]
 debug = 0

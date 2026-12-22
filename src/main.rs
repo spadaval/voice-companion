@@ -680,7 +680,7 @@ impl Render for Pill {
                                     let id = card.id.clone();
                                     let label = match entry.kind.as_str() {
                                         "result" => "Result",
-                                        "outcome" => "Goal",
+                                        "outcome" => "Outcome",
                                         "criteria" => "Success criteria",
                                         "why" => "Why",
                                         _ => "Source",
