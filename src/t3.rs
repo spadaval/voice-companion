@@ -37,6 +37,14 @@ impl T3 {
         }
     }
 
+    #[cfg(test)]
+    pub fn answering(reply: Value) -> Self {
+        Self {
+            fixture: Some(Box::new(move |_, _| Ok(reply.clone()))),
+            ..Self::new(Some("assistant".into()))
+        }
+    }
+
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }

@@ -49,6 +49,8 @@ pub enum Action {
     Reset,
     Mic,
     Speaker,
+    /// List the sound devices for the settings page. Ignored during a call.
+    Devices,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -111,6 +113,7 @@ impl State {
             }
             Action::Mic => self.controls.mic = !self.controls.mic,
             Action::Speaker => self.controls.speaker = !self.controls.speaker,
+            Action::Devices => (),
         }
     }
 }
@@ -122,6 +125,7 @@ pub async fn run(
     states: Sender<State>,
     ui: Sender<Approval>,
     links: Sender<Vec<Link>>,
+    found: Sender<Devices>,
 ) {
     let mut state = State::default();
     loop {
@@ -129,6 +133,12 @@ pub async fn run(
             let Ok(action) = actions.recv().await else {
                 return;
             };
+            if matches!(action, Action::Devices) {
+                if let Ok(devices) = devices() {
+                    let _ = found.try_send(devices);
+                }
+                continue;
+            }
             state.apply(action);
             if states.send(state).await.is_err() {
                 return;
@@ -222,22 +232,26 @@ impl Audio {
     }
 }
 
-/// The names of the microphones and speakers the settings page can offer.
+/// The names of the sound devices the settings page can offer.
+#[derive(Clone, Debug, Default)]
+pub struct Devices {
+    pub microphones: Vec<String>,
+    pub speakers: Vec<String>,
+}
+
 /// A name that two devices share cannot be told apart, so it is left out.
-pub fn devices() -> (Vec<String>, Vec<String>) {
-    let Ok(audio) = Audio::open() else {
-        return Default::default();
-    };
+fn devices() -> Result<Devices> {
+    let audio = Audio::open()?;
     let f = &audio.0;
     let unique = |count: i16, name: &dyn Fn(u16) -> String| {
         let names: Vec<String> = (0..count.max(0) as u16).map(name).collect();
         let once = |n: &&String| !n.is_empty() && names.iter().filter(|o| o == n).count() == 1;
         names.iter().filter(once).cloned().collect()
     };
-    (
-        unique(f.recording_devices(), &|i| f.recording_device_name(i)),
-        unique(f.playout_devices(), &|i| f.playout_device_name(i)),
-    )
+    Ok(Devices {
+        microphones: unique(f.recording_devices(), &|i| f.recording_device_name(i)),
+        speakers: unique(f.playout_devices(), &|i| f.playout_device_name(i)),
+    })
 }
 
 struct Call {
@@ -550,7 +564,12 @@ impl Delegations {
         self.speech.answered = true;
     }
 
-    fn replied(&mut self) {
+    fn replied(&mut self, reply: &jobs::Reply) {
+        if !reply.answer {
+            // The user may be speaking over a progress note or news of
+            // earlier work. What they say is still a new request.
+            return;
+        }
         // A trailing fragment or approval discussion during this job
         // cannot authorize a new handoff after the result. Already
         // delivered corrections supersede the job before this point.
@@ -595,7 +614,7 @@ async fn call(
                     state.apply(a);
                     states.send(*state).await?;
                 }
-                Some(Action::Start | Action::Interrupt | Action::Resume | Action::Reset) => continue,
+                Some(_) => continue,
             },
             result = &mut connecting => break result.context("Setup timed out")??,
         }
@@ -633,7 +652,7 @@ async fn call(
                     states.send(*state).await?;
                     continue;
                 }
-                Some(Action::Start) => continue,
+                Some(Action::Start | Action::Devices) => continue,
                 other => return Ok(other),
             },
             event = call.events.recv() => match event? {
@@ -666,11 +685,11 @@ async fn call(
                 }
             },
             reply = results.recv() => {
-                let (id,text) = reply?;
-                if current.as_ref()==Some(&id) && !state.interrupted() {
-                    call.channel.send(&serde_json::to_vec(&jobs::append(&id,&text))?,false)
+                let reply = reply?;
+                if current.as_ref()==Some(&reply.id) && !state.interrupted() {
+                    call.channel.send(&serde_json::to_vec(&jobs::append(&reply.id,&reply.text))?,false)
                         .context("Voice disconnected")?;
-                    delegations.replied();
+                    delegations.replied(&reply);
                 }
             }
             () = &mut worker => bail!("Worker closed"),
@@ -722,6 +741,28 @@ mod tests {
         assert!(!updates.try_recv().unwrap().controls.mic);
         assert!(updates.is_empty());
     }
+    fn reply(answer: bool) -> jobs::Reply {
+        jobs::Reply {
+            id: "first".into(),
+            text: "Done.".into(),
+            answer,
+        }
+    }
+
+    #[test]
+    fn a_correction_spoken_over_a_progress_note_is_a_new_request() {
+        let mut jobs = Delegations::default();
+        dispatch(&mut jobs, "first");
+        jobs.transcript(&speech(10, "No, Blue Ferry"), true);
+        jobs.replied(&reply(false));
+        dispatch(&mut jobs, "correction");
+        jobs.replied(&reply(true));
+        // News of work that was sent earlier arrives as the user speaks again.
+        jobs.transcript(&speech(20, "And the radio?"), true);
+        jobs.replied(&reply(false));
+        dispatch(&mut jobs, "next");
+    }
+
     fn speech(start_ms: u64, text: &str) -> Value {
         json!({"type":"input_transcript.added","start_ms":start_ms, "item":{"text":text}})
     }
@@ -780,7 +821,7 @@ mod tests {
             jobs.transcript(&speech(10, "Blue Ferry"), true);
             dispatch(&mut jobs, "first");
             jobs.transcript(&speech(20, phrase), true);
-            jobs.replied();
+            jobs.replied(&reply(true));
             acknowledgement(&mut jobs, "after-result");
             jobs.transcript(&speech(20, phrase), true);
             assert!(matches!(jobs.route(&delegation("repeat")), Handoff::Ignore));
@@ -794,7 +835,7 @@ mod tests {
         let mut jobs = Delegations::default();
         jobs.transcript(&speech(190, "Ferry"), true);
         dispatch(&mut jobs, "first");
-        jobs.replied();
+        jobs.replied(&reply(true));
         jobs.transcript(
             &json!({"type":"output_transcript.added","start_ms":290,"item":{"text":"Accepted"}}),
             true,

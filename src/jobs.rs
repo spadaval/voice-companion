@@ -98,6 +98,14 @@ impl Request {
     }
 }
 
+/// Something for LoRA to say about a request.
+pub struct Reply {
+    pub id: String,
+    pub text: String,
+    /// The request's answer, not a progress note or later news of sent work.
+    pub answer: bool,
+}
+
 pub fn append(id: &str, text: &str) -> Value {
     json!({"type":"delegation.context.append","delegation_item_id":id,
         "channel":"speakable","content":[{"type":"input_text","text":text}]})
@@ -117,10 +125,10 @@ impl Worker {
         if connected.lor.is_some() {
             tools.extend(Lor::specs());
         }
-        if connected.browser_on {
+        if connected.browser.is_some() {
             tools.extend(Browser::specs());
         }
-        if rpc.has_t3().await? {
+        if rpc.has_t3(connected.t3_url.as_deref()).await? {
             tools.extend(connected.t3.specs());
             tools.extend(Projects::specs());
         }
@@ -136,7 +144,7 @@ impl Worker {
         &mut self,
         input: String,
         tools: &mut Tools,
-        progress: &Sender<(String, String)>,
+        progress: &Sender<Reply>,
         id: &str,
     ) -> Result<String> {
         self.seq += 1;
@@ -170,16 +178,17 @@ impl Worker {
                     let name = field(p, "tool")?;
                     if !announced {
                         announced = true;
-                        let _ = progress.try_send((
-                            id.to_owned(),
-                            match name.split('_').next() {
+                        let _ = progress.try_send(Reply {
+                            id: id.to_owned(),
+                            text: match name.split('_').next() {
                                 Some("lor") => "Checking your notes.",
                                 Some("project") => "Checking the project.",
                                 Some("browser") => "Checking the browser.",
                                 _ => "Checking T3 Code.",
                             }
                             .to_owned(),
-                        ));
+                            answer: false,
+                        });
                     }
                     let result = tools.invoke(name, &p["arguments"]).await;
                     self.rpc
@@ -202,9 +211,10 @@ impl Worker {
 }
 
 struct Tools {
-    browser: Browser,
-    browser_on: bool,
+    browser: Option<Browser>,
     t3: T3,
+    /// Where T3 should be registered, when the settings page says.
+    t3_url: Option<String>,
     lor: Option<Lor>,
     /// Looked up on first use, then kept for the call.
     projects: Option<Projects>,
@@ -221,9 +231,11 @@ impl Tools {
             None => None,
         };
         Self {
-            browser: Browser::new(settings.browser_port),
-            browser_on: settings.browser,
+            browser: settings
+                .browser
+                .then(|| Browser::new(settings.browser_port)),
             t3: T3::new(assistant),
+            t3_url: settings.t3_url(),
             lor,
             projects: None,
             links: vec![],
@@ -255,7 +267,10 @@ impl Tools {
         } else {
             self.wrote |= write;
             match name.split('_').next() {
-                Some("browser") => self.browser.invoke(name, args, &self.ui).await,
+                Some("browser") => match &mut self.browser {
+                    Some(browser) => browser.invoke(name, args, &self.ui).await,
+                    None => Err(anyhow::anyhow!("Browser is off")),
+                },
                 Some("project") => self.project(name, args).await,
                 Some("lor") => match &self.lor {
                     Some(lor) => lor.invoke(name, args, &mut self.links).await,
@@ -287,7 +302,7 @@ impl Tools {
 pub async fn run(
     settings: Settings,
     inbox: Receiver<Request>,
-    replies: Sender<(String, String)>,
+    replies: Sender<Reply>,
     ui: Sender<Approval>,
     links: Sender<Vec<Link>>,
 ) {
@@ -303,7 +318,7 @@ pub async fn run(
     while let Ok(mut job) = inbox.recv().await {
         loop {
             let input = json!({"previousRequest":previous,"previousResult":previous_result,"currentRequest":job.text,
-                "selectedTab":tools.browser.selected(),"selectedThread":tools.t3.selected()})
+                "selectedTab":tools.browser.as_ref().and_then(Browser::selected),"selectedThread":tools.t3.selected()})
             .to_string();
             previous_result.clear();
             previous = job.text.clone();
@@ -341,7 +356,12 @@ pub async fn run(
             };
             previous_result = message.clone();
             let _ = links.try_send(tools.links.clone());
-            if replies.send((job.id.clone(), message)).await.is_err() {
+            let reply = Reply {
+                id: job.id.clone(),
+                text: message,
+                answer: true,
+            };
+            if replies.send(reply).await.is_err() {
                 return;
             }
             let Some((thread, run)) = tools.t3.follow.take() else {
@@ -362,7 +382,12 @@ pub async fn run(
                 "I lost the T3 status connection. The work may still be running.".into()
             });
             previous_result = text.clone();
-            let _ = replies.send((job.id, text)).await;
+            let news = Reply {
+                id: job.id,
+                text,
+                answer: false,
+            };
+            let _ = replies.send(news).await;
             break;
         }
     }
@@ -414,6 +439,10 @@ fn approvals_expose_direction_changes_and_wrap_long_targets() {
 #[cfg(test)]
 mod integration {
     use super::*;
+
+    fn selected(tools: &Tools) -> Option<&str> {
+        tools.browser.as_ref()?.selected()
+    }
 
     #[tokio::test]
     #[ignore = "Run through tests/fixture.py with ChatGPT login and disposable Chromium"]
@@ -503,11 +532,11 @@ mod integration {
                     .turn(request.to_string(), &mut tools, &progress, "demo")
                     .await?;
                 if index == 0 {
-                    first = tools.browser.selected().context("No selection")?.into()
+                    first = selected(&tools).context("No selection")?.into()
                 }
                 if index == 1 {
                     ensure!(
-                        tools.browser.selected().context("No correction")? != first,
+                        selected(&tools).context("No correction")? != first,
                         "Same selection"
                     )
                 }
@@ -533,16 +562,39 @@ mod integration {
 }
 
 #[tokio::test]
-async fn a_request_can_ask_for_only_one_write_and_absent_services_say_so() {
+async fn a_request_can_ask_for_only_one_write() {
     let (ui, prompts) = async_channel::unbounded();
     let mut tools = Tools::new(&Settings::default(), ui).await;
+    tools.t3 = T3::answering(json!({"threadId":"assistant","runId":"r","delivery":"queued"}));
     let send = json!({"message":"Check the plan"});
-    let first = tools.invoke("assistant_send", &send).await;
-    let second = tools
-        .invoke("browser_navigate", &json!({"url":"https://example.org"}))
-        .await;
-    assert!(first["success"] == false && second["success"] == false);
-    assert!(prompts.is_empty());
+    for request in 0..2 {
+        tools.wrote = false;
+        let (first, ()) = tokio::join!(tools.invoke("assistant_send", &send), async {
+            prompts
+                .recv()
+                .await
+                .unwrap()
+                .answer
+                .send(true)
+                .await
+                .unwrap();
+        });
+        assert_eq!(first["success"], true, "request {request}");
+        // The same send again would work, so only the limit can stop it.
+        let second = tools.invoke("assistant_send", &send);
+        let second = timeout(Duration::from_secs(1), second).await;
+        assert_eq!(second.expect("asked again")["success"], false);
+        assert!(prompts.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn services_that_are_off_are_not_used() {
+    let (ui, prompts) = async_channel::unbounded();
+    let mut tools = Tools::new(&Settings::default(), ui).await;
+    assert!(tools.browser.is_none());
+    let tabs = tools.invoke("browser_tabs", &json!({})).await;
+    assert!(tabs["success"] == false && prompts.is_empty());
     let note = tools.invoke("lor_search", &json!({"query":"boat"})).await;
     assert!(note.to_string().contains("Life on Rails did not answer"));
 }

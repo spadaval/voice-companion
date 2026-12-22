@@ -1,6 +1,6 @@
-//! What the settings page shows and does: list the sound devices, say what LoRA
-//! can reach, and sign in through the Codex CLI, which opens the browser itself.
-use crate::{codex, lor::Lor, settings::Settings, voice};
+//! What the settings page shows and does: say what LoRA can reach
+//! and sign in through the Codex CLI, which opens the browser itself.
+use crate::{codex, lor::Lor, settings::Settings};
 use anyhow::{Context, Result, ensure};
 use async_channel::{Receiver, Sender};
 use serde_json::Value;
@@ -24,10 +24,8 @@ pub enum Status {
     Missing,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Report {
-    pub microphones: Vec<String>,
-    pub speakers: Vec<String>,
     pub codex: Status,
     pub t3: Status,
     pub lor: Status,
@@ -36,18 +34,20 @@ pub struct Report {
 /// Long enough to finish signing in on a web page.
 const SIGN_IN: Duration = Duration::from_secs(300);
 
-pub async fn run(tasks: Receiver<Task>, reports: Sender<Report>) {
-    while let Ok(mut task) = tasks.recv().await {
+/// Each task carries a number and its report returns it, so the page can tell
+/// an answer to its last click from an older one.
+pub async fn run(tasks: Receiver<(u64, Task)>, reports: Sender<(u64, Report)>) {
+    while let Ok((mut number, mut task)) = tasks.recv().await {
         loop {
             // A newer click replaces a sign-in the user gave up on.
             tokio::select! {
                 biased;
                 newer = tasks.recv() => {
                     let Ok(newer) = newer else { return };
-                    task = newer;
+                    (number, task) = newer;
                 }
                 report = perform(task) => {
-                    if reports.send(report).await.is_err() {
+                    if reports.send((number, report)).await.is_err() {
                         return;
                     }
                     break;
@@ -67,19 +67,16 @@ async fn perform(task: Task) -> Report {
     };
     let (codex, t3, lor) =
         tokio::join!(codex_status(), t3_status(&settings), lor_status(&settings));
-    let (microphones, speakers) = voice::devices();
-    Report {
-        microphones,
-        speakers,
-        codex,
-        t3,
-        lor,
-    }
+    Report { codex, t3, lor }
 }
 
 async fn connect_t3(settings: &Settings) -> Result<()> {
     let url = settings.t3_url().context("No server")?;
-    if registered().await?.and_then(|server| url_of(&server)) != Some(url.clone()) {
+    // Adding it again also turns on a server that was disabled.
+    let ready = registered()
+        .await?
+        .is_some_and(|server| server["enabled"] != false && url_of(&server) == Some(url.clone()));
+    if !ready {
         cli(&["mcp", "add", codex::T3_SERVER, "--url", &url], SIGN_IN).await?;
     }
     if t3_status(settings).await != Status::Connected {
@@ -91,7 +88,14 @@ async fn connect_t3(settings: &Settings) -> Result<()> {
 async fn cli(args: &[&str], limit: Duration) -> Result<String> {
     let output = timeout(limit, codex::cli()?.args(args).output()).await??;
     ensure!(output.status.success(), "Codex command failed");
-    Ok(String::from_utf8(output.stdout)?)
+    // `login status` answers on the error output.
+    let text = [output.stdout, output.stderr].map(String::from_utf8);
+    let [out, err] = text;
+    Ok(if args == ["login", "status"] {
+        err? + &out?
+    } else {
+        out?
+    })
 }
 
 const QUICK: Duration = Duration::from_secs(15);
@@ -101,8 +105,9 @@ async fn codex_status() -> Status {
         return Status::Missing;
     }
     match cli(&["login", "status"], QUICK).await {
-        Ok(_) => Status::Connected,
-        Err(_) => Status::SignedOut,
+        // Calls need a ChatGPT login. An API key does not count.
+        Ok(status) if status.contains("ChatGPT") => Status::Connected,
+        _ => Status::SignedOut,
     }
 }
 

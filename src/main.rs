@@ -21,7 +21,12 @@ struct Pill {
     /// What LoRA read for the last answer. Clicking one opens it.
     links: Vec<jobs::Link>,
     page: Option<page::Page>,
-    setup: async_channel::Sender<setup::Task>,
+    setup: async_channel::Sender<(u64, setup::Task)>,
+    /// The number of the last task sent to `setup`.
+    asked: u64,
+    report: setup::Report,
+    /// A sign-in is waiting in the browser.
+    waiting: bool,
     state: State,
     send: async_channel::Sender<Action>,
     hint: Option<&'static str>,
@@ -127,13 +132,9 @@ impl Pill {
 
     fn toggle_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hint = None;
-        self.page = match self.page.take() {
-            Some(_) => None,
-            None => {
-                let _ = self.setup.try_send(setup::Task::Check);
-                Some(page::Page::open())
-            }
-        };
+        if self.page.take().is_none() {
+            self.open_page();
+        }
         self.resize(window);
         cx.notify();
     }
@@ -504,15 +505,17 @@ fn main() {
     let (links, read) = async_channel::unbounded::<Vec<jobs::Link>>();
     let (setup, tasks) = async_channel::unbounded();
     let (reports, checked) = async_channel::unbounded();
+    let (found, devices) = async_channel::unbounded();
+    let stop_setup = setup.clone();
     let worker = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("voice runtime")
-            .block_on(voice::run(actions, states, ui, links))
+            .block_on(voice::run(actions, states, ui, links, found))
     });
     // Signing in can take minutes. It must not hold up a call.
-    std::thread::spawn(move || {
+    let helper = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -641,11 +644,22 @@ fn main() {
                 })
                 .detach();
                 cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(report) = checked.recv().await {
+                    while let Ok((number, report)) = checked.recv().await {
+                        let shown = this.update_in(cx, |pill, _, cx| {
+                            pill.show_report(number, report);
+                            cx.notify();
+                        });
+                        if shown.is_err() {
+                            return;
+                        }
+                    }
+                })
+                .detach();
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(devices) = devices.recv().await {
                         let shown = this.update_in(cx, |pill, _, cx| {
                             if let Some(page) = &mut pill.page {
-                                page.report = report;
-                                page.waiting = false;
+                                page.devices = Some(devices);
                                 cx.notify();
                             }
                         });
@@ -660,6 +674,9 @@ fn main() {
                     links: vec![],
                     page: None,
                     setup,
+                    asked: 0,
+                    report: setup::Report::default(),
+                    waiting: false,
                     send,
                     state: State::default(),
                     hint: None,
@@ -675,6 +692,9 @@ fn main() {
         .detach();
     });
     shutdown.close();
+    // Ends a sign-in that is still waiting, which holds a local port.
+    stop_setup.close();
+    let _ = helper.join();
     if worker.join().is_err() {
         std::process::exit(1);
     }

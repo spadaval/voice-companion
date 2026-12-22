@@ -4,6 +4,7 @@ use crate::{
     CORAL, INK, MINT, Pill,
     settings::{Settings, server_address},
     setup::{Report, Status, Task},
+    voice::{Action, Devices},
 };
 use gpui::{prelude::*, *};
 
@@ -12,9 +13,8 @@ const FAINT: u32 = 0x252c33;
 
 pub struct Page {
     pub settings: Settings,
-    pub report: Report,
-    /// A sign-in is waiting in the browser.
-    pub waiting: bool,
+    /// Unknown until the sound system has answered.
+    pub devices: Option<Devices>,
     pub notice: Option<&'static str>,
 }
 
@@ -30,8 +30,7 @@ impl Page {
         };
         Self {
             settings: settings.unwrap_or_default(),
-            report: Report::default(),
-            waiting: false,
+            devices: None,
             notice,
         }
     }
@@ -112,22 +111,46 @@ impl Pill {
     }
 
     fn set_up(&mut self, task: Task) {
-        if let Some(page) = &mut self.page {
-            page.waiting = task != Task::Check;
+        self.waiting = task != Task::Check;
+        self.asked += 1;
+        let _ = self.setup.try_send((self.asked, task));
+    }
+
+    /// Reads the settings file again and checks every connection.
+    pub fn open_page(&mut self) {
+        self.page = Some(Page::open());
+        // A sign-in in the browser goes on, and its report will come.
+        if !self.waiting {
+            self.set_up(Task::Check);
         }
-        let _ = self.setup.try_send(task);
+        let _ = self.send.try_send(Action::Devices);
+    }
+
+    pub fn show_report(&mut self, number: u64, report: Report) {
+        if number == self.asked {
+            self.report = report;
+            self.waiting = false;
+        }
     }
 
     pub fn render_page(&self, page: &Page, cx: &Context<Self>) -> impl IntoElement {
         let settings = &page.settings;
-        let report = &page.report;
-        let device = |name: &Option<String>, known: &[String]| match name {
+        let report = &self.report;
+        let device = |name: &Option<String>, known: Option<&Vec<String>>| match name {
             None => ("System default".to_owned(), 0xf4f6fb),
-            Some(name) if known.is_empty() || known.contains(name) => (name.clone(), 0xf4f6fb),
+            Some(name) if known.is_none_or(|known| known.contains(name)) => {
+                (name.clone(), 0xf4f6fb)
+            }
             Some(name) => (format!("Unplugged: {name}"), CORAL),
         };
-        let microphone = device(&settings.microphone, &report.microphones);
-        let speaker = device(&settings.speaker, &report.speakers);
+        let microphone = device(
+            &settings.microphone,
+            page.devices.as_ref().map(|d| &d.microphones),
+        );
+        let speaker = device(
+            &settings.speaker,
+            page.devices.as_ref().map(|d| &d.speakers),
+        );
         let status = |status: Status, missing: &'static str| match status {
             Status::Checking => ("Checking…", QUIET),
             Status::Connected => ("Connected", MINT),
@@ -142,7 +165,7 @@ impl Pill {
             Some(server) => (server.clone(), 0xf4f6fb),
             None => ("Copy T3 Code's address first".into(), QUIET),
         };
-        let footer = if page.waiting {
+        let footer = if self.waiting {
             "Finish signing in in your browser."
         } else {
             page.notice.unwrap_or("Changes apply to your next call.")
@@ -166,12 +189,13 @@ impl Pill {
                     "microphone",
                     "Change",
                     |pill, _| {
-                        if let Some(page) = &mut pill.page {
-                            let next = next_device(
-                                page.settings.microphone.as_deref(),
-                                &page.report.microphones,
-                            );
-                            page.change(|s| s.microphone = next);
+                        if let Some(page) = &mut pill.page
+                            && let Some(known) = page.devices.clone()
+                        {
+                            page.change(|s| {
+                                s.microphone =
+                                    next_device(s.microphone.as_deref(), &known.microphones);
+                            });
                         }
                     },
                 )),
@@ -181,10 +205,12 @@ impl Pill {
                 "speaker",
                 "Change",
                 |pill, _| {
-                    if let Some(page) = &mut pill.page {
-                        let next =
-                            next_device(page.settings.speaker.as_deref(), &page.report.speakers);
-                        page.change(|s| s.speaker = next);
+                    if let Some(page) = &mut pill.page
+                        && let Some(known) = page.devices.clone()
+                    {
+                        page.change(|s| {
+                            s.speaker = next_device(s.speaker.as_deref(), &known.speakers);
+                        });
                     }
                 },
             )))
@@ -231,8 +257,8 @@ impl Pill {
                     match server_address(&pasted.unwrap_or_default()) {
                         Ok(address) => {
                             page.change(|s| s.server = Some(address));
-                            page.report.t3 = Status::Checking;
-                            page.report.lor = Status::Checking;
+                            pill.report.t3 = Status::Checking;
+                            pill.report.lor = Status::Checking;
                             pill.set_up(Task::Check);
                         }
                         Err(_) => page.notice = Some("The clipboard doesn't hold an address."),
@@ -263,7 +289,9 @@ impl Pill {
                             .child(footer),
                     )
                     .child(self.choice(cx, "check-again", "Check again", |pill, _| {
-                        pill.set_up(Task::Check);
+                        pill.waiting = false;
+                        pill.report = Report::default();
+                        pill.open_page();
                     }))
                     .child(self.choice(cx, "file", "Open file", |pill, cx| {
                         let Some(page) = &mut pill.page else { return };

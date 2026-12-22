@@ -84,7 +84,8 @@ impl Settings {
 
     /// The address of T3 Code's tools for other programs.
     pub fn t3_url(&self) -> Option<String> {
-        Some(format!("{}/mcp", self.server.as_deref()?))
+        let server = self.server.as_deref()?.trim_end_matches('/');
+        Some(format!("{server}/mcp"))
     }
 
     /// LoR runs beside T3 Code, on its usual port, unless the file says otherwise.

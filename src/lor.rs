@@ -70,16 +70,23 @@ impl Lor {
                     .await
             }
             "lor_read" => {
-                let from = args["from"].as_str().unwrap_or("0");
+                // LoR gives the next part as a number, and it may come back as one.
+                let from = match &args["from"] {
+                    Value::String(from) => from.clone(),
+                    Value::Null => "0".into(),
+                    from => from.to_string(),
+                };
                 let note = self
                     .get(
                         "voice/note",
-                        &[("path", field(args, "path")?), ("from", from)],
+                        &[("path", field(args, "path")?), ("from", &from)],
                     )
                     .await?;
                 if let Some(url) = self.address(&note["url"]) {
                     links.push(Link {
-                        label: field(&note, "title")?.into(),
+                        label: field(&note, "title")
+                            .or_else(|_| field(&note, "path"))?
+                            .into(),
                         detail: field(&note, "path")?.into(),
                         url,
                     });
@@ -187,6 +194,22 @@ mod tests {
             assert_eq!(links[0].label, "Night boat");
             assert!(links[0].url.starts_with(opened), "{}", links[0].url);
         }
+    }
+
+    #[tokio::test]
+    async fn the_next_part_of_an_untitled_note_can_be_read() {
+        let (listener, lor) = lor().await;
+        let mut links = vec![];
+        let args = json!({"path":"Log.md","from":16000});
+        let note =
+            json!({"path":"Log.md","title":" ","url":"/notes?slug=x","text":"End.","next":null});
+        let (line, read) = tokio::join!(
+            serve(listener, "200 OK", note),
+            lor.invoke("lor_read", &args, &mut links)
+        );
+        assert!(line.contains("from=16000"), "{line}");
+        assert!(read.is_ok());
+        assert_eq!(links[0].label, "Log.md");
     }
 
     #[tokio::test]

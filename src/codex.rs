@@ -89,11 +89,14 @@ impl Server {
         Ok(rpc)
     }
 
-    /// Registering T3 with Codex is what connects it. There is no other switch.
-    pub async fn has_t3(&mut self) -> Result<bool> {
+    /// Registering T3 with Codex is what connects it. With a home server on the
+    /// settings page, it must be that server's T3.
+    pub async fn has_t3(&mut self, wanted: Option<&str>) -> Result<bool> {
         let settings = self.request(9, "config/read", json!({})).await?;
         let server = &settings["config"]["mcp_servers"][T3_SERVER];
-        Ok(server.is_object() && server["enabled"] != false)
+        Ok(server.is_object()
+            && server["enabled"] != false
+            && wanted.is_none_or(|url| server["url"] == url))
     }
 
     // An empty mcp_servers table merges with user settings. Disable each
