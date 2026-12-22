@@ -1,6 +1,7 @@
 use crate::{
     codex::Server,
-    jobs::{self, Approval},
+    jobs::{self, Approval, Link},
+    settings::Settings,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::{Receiver, Sender};
@@ -42,7 +43,6 @@ impl Default for Controls {
 #[derive(Clone, Copy)]
 pub enum Action {
     Start,
-    StartProject,
     End,
     Interrupt,
     Resume,
@@ -53,7 +53,6 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub phase: Phase,
-    pub project: bool,
     pub controls: Controls,
     pub error: Option<&'static str>,
 }
@@ -61,7 +60,6 @@ impl Default for State {
     fn default() -> Self {
         Self {
             phase: Phase::Ready,
-            project: false,
             controls: Controls::default(),
             error: None,
         }
@@ -93,10 +91,7 @@ impl State {
     }
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Start | Action::StartProject | Action::Reset => {
-                if !matches!(action, Action::Reset) {
-                    self.project = matches!(action, Action::StartProject);
-                }
+            Action::Start | Action::Reset => {
                 self.phase = Phase::Connecting;
                 self.error = None;
             }
@@ -126,7 +121,7 @@ pub async fn run(
     actions: Receiver<Action>,
     states: Sender<State>,
     ui: Sender<Approval>,
-    sources: Sender<crate::project_call::Sources>,
+    links: Sender<Vec<Link>>,
 ) {
     let mut state = State::default();
     loop {
@@ -140,7 +135,7 @@ pub async fn run(
             }
             continue;
         }
-        let result = call(&actions, &states, &mut state, ui.clone(), sources.clone()).await;
+        let result = call(&actions, &states, &mut state, ui.clone(), links.clone()).await;
         match result {
             Ok(Some(action)) => state.apply(action),
             Ok(None) => return,
@@ -173,8 +168,7 @@ fn reason(error: &anyhow::Error) -> &'static str {
         "Invalid audio device",
         "Setup timed out",
         "Voice disconnected",
-        "Check project access",
-        "Check COMPANION_PROJECTS",
+        "Check settings file",
         "Live session closed",
         "Track control failed",
         "Mic stop failed",
@@ -198,11 +192,11 @@ enum Event {
 
 // Index zero is the default on PulseAudio. An explicit device name must
 // match exactly and uniquely. Never silently substitute another microphone.
-fn device(key: &str, count: i16, name: impl Fn(u16) -> String) -> Result<u16> {
-    let Some(wanted) = std::env::var_os(key) else {
+fn device(wanted: Option<&str>, count: i16, name: impl Fn(u16) -> String) -> Result<u16> {
+    let Some(wanted) = wanted else {
         return Ok(0);
     };
-    let mut matches = (0..count.max(0) as u16).filter(|&i| name(i) == wanted.to_string_lossy());
+    let mut matches = (0..count.max(0) as u16).filter(|&i| name(i) == wanted);
     let index = matches.next().context("Invalid audio device")?;
     ensure!(matches.next().is_none(), "Invalid audio device");
     Ok(index)
@@ -216,6 +210,36 @@ impl Drop for Audio {
         self.0.release_platform_adm();
     }
 }
+impl Audio {
+    /// Holds the sound system with the microphone and speaker both off.
+    fn open() -> Result<Self> {
+        let f = PeerConnectionFactory::default();
+        ensure!(f.acquire_platform_adm(), "Audio unavailable");
+        let audio = Self(f);
+        audio.0.set_adm_recording_enabled(false);
+        audio.0.set_adm_playout_enabled(false);
+        Ok(audio)
+    }
+}
+
+/// The names of the microphones and speakers the settings page can offer.
+/// A name that two devices share cannot be told apart, so it is left out.
+pub fn devices() -> (Vec<String>, Vec<String>) {
+    let Ok(audio) = Audio::open() else {
+        return Default::default();
+    };
+    let f = &audio.0;
+    let unique = |count: i16, name: &dyn Fn(u16) -> String| {
+        let names: Vec<String> = (0..count.max(0) as u16).map(name).collect();
+        let once = |n: &&String| !n.is_empty() && names.iter().filter(|o| o == n).count() == 1;
+        names.iter().filter(once).cloned().collect()
+    };
+    (
+        unique(f.recording_devices(), &|i| f.recording_device_name(i)),
+        unique(f.playout_devices(), &|i| f.playout_device_name(i)),
+    )
+}
+
 struct Call {
     pc: PeerConnection,
     channel: DataChannel,
@@ -234,7 +258,6 @@ impl Drop for Call {
     }
 }
 
-// The device-free test uses the same event handling and negotiation as a call.
 fn peer(
     f: &PeerConnectionFactory,
     track: &RtcAudioTrack,
@@ -274,7 +297,6 @@ fn peer(
 async fn negotiate(
     pc: &PeerConnection,
     rpc: Server,
-    projects: Option<Vec<String>>,
     verify_silent: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let offer = pc
@@ -289,7 +311,7 @@ async fn negotiate(
         "Voice not negotiated"
     );
     pc.set_local_description(offer).await?;
-    let answer = rpc.answer(sdp, projects).await?;
+    let answer = rpc.answer(sdp).await?;
     ensure!(
         answer.contains("a=sendrecv") && answer.contains("opus/48000"),
         "Voice not negotiated"
@@ -335,23 +357,25 @@ impl Call {
         Ok(())
     }
 
-    async fn open(projects: Option<Vec<String>>) -> Result<Self> {
-        let f = PeerConnectionFactory::default();
-        ensure!(f.acquire_platform_adm(), "Audio unavailable");
-        let audio = Audio(f);
+    async fn open(settings: &Settings) -> Result<Self> {
+        let audio = Audio::open()?;
         let f = &audio.0;
-        f.set_adm_recording_enabled(false);
-        f.set_adm_playout_enabled(false);
         ensure!(
             f.recording_devices() > 0
-                && f.set_recording_device(device("COMPANION_MIC", f.recording_devices(), |i| f
-                    .recording_device_name(i))?),
+                && f.set_recording_device(device(
+                    settings.microphone.as_deref(),
+                    f.recording_devices(),
+                    |i| f.recording_device_name(i)
+                )?),
             "No microphone"
         );
         ensure!(
             f.playout_devices() > 0
-                && f.set_playout_device(device("COMPANION_SPEAKER", f.playout_devices(), |i| f
-                    .playout_device_name(i))?),
+                && f.set_playout_device(device(
+                    settings.speaker.as_deref(),
+                    f.playout_devices(),
+                    |i| f.playout_device_name(i)
+                )?),
             "No speaker"
         );
         let rpc = Server::open().await?;
@@ -366,7 +390,7 @@ impl Call {
             events,
         };
         call.verify_silent()?;
-        negotiate(&call.pc, rpc, projects, || call.verify_silent()).await?;
+        negotiate(&call.pc, rpc, || call.verify_silent()).await?;
         loop {
             match call.events.recv().await? {
                 Event::Open => break,
@@ -460,15 +484,25 @@ impl Interrupt {
 // Live can ask again under a new ID after receiving a result. It has no
 // turn key linking a delegation to input audio. Never run an unpaired
 // delegation later on the strength of unrelated speech.
-#[derive(Default)]
-struct ProjectSpeech {
+struct Speech {
     latest_ms: Option<u64>,
     fresh: bool,
     answered: bool,
-    receipt: Option<crate::project_call::ReceiptCue>,
 }
 
-impl ProjectSpeech {
+impl Default for Speech {
+    fn default() -> Self {
+        Self {
+            latest_ms: None,
+            // The first request cannot repeat an earlier one, even if it
+            // overtakes the words it came from.
+            fresh: true,
+            answered: false,
+        }
+    }
+}
+
+impl Speech {
     fn observe(&mut self, event: &Value, listening: bool) {
         let Some(start) = event["start_ms"].as_u64() else {
             return;
@@ -480,15 +514,8 @@ impl ProjectSpeech {
             return;
         }
         self.latest_ms = Some(start);
-        self.receipt = None;
         self.fresh = listening;
         self.answered = !listening;
-    }
-
-    fn reset(&mut self) {
-        self.receipt = None;
-        self.fresh = false;
-        self.answered = true;
     }
 }
 
@@ -501,7 +528,7 @@ fn has_word(event: &Value) -> bool {
 #[derive(Default)]
 struct Delegations {
     seen: HashSet<String>,
-    project: Option<ProjectSpeech>,
+    speech: Speech,
 }
 
 enum Handoff {
@@ -510,56 +537,41 @@ enum Handoff {
     Ignore,
 }
 
-impl Delegations {
-    fn new(project: bool) -> Self {
-        Self {
-            project: project.then(ProjectSpeech::default),
-            ..Self::default()
-        }
-    }
+const REPEATED: &str =
+    "No new request was started. If you meant to change something, please say it again.";
 
+impl Delegations {
     fn transcript(&mut self, event: &Value, listening: bool) {
-        if let Some(speech) = self.project.as_mut() {
-            speech.observe(event, listening);
-        }
+        self.speech.observe(event, listening);
     }
 
     fn pause(&mut self) {
-        if let Some(speech) = self.project.as_mut() {
-            speech.reset();
-        }
+        self.speech.fresh = false;
+        self.speech.answered = true;
     }
 
-    fn replied(&mut self, receipt: Option<crate::project_call::ReceiptCue>) {
-        if let Some(speech) = self.project.as_mut() {
-            // A trailing fragment or approval discussion during this job
-            // cannot authorize a new handoff after the result. Already
-            // delivered corrections supersede the job before this point.
-            speech.fresh = false;
-            speech.receipt = receipt;
-            speech.answered = false;
-        }
+    fn replied(&mut self) {
+        // A trailing fragment or approval discussion during this job
+        // cannot authorize a new handoff after the result. Already
+        // delivered corrections supersede the job before this point.
+        self.speech.fresh = false;
+        self.speech.answered = false;
     }
 
     fn route(&mut self, event: &Value) -> Handoff {
         let Some(job) = jobs::Request::parse(event, &mut self.seen) else {
             return Handoff::Ignore;
         };
-        let Some(speech) = self.project.as_mut() else {
-            return Handoff::Dispatch(job);
-        };
-        if std::mem::take(&mut speech.fresh) {
+        if std::mem::take(&mut self.speech.fresh) {
             return Handoff::Dispatch(job);
         }
         // A silent drop can leave Live waiting for this ID. Acknowledge
         // at most once between inputs/results to avoid a feedback loop.
         // Do not replace the current worker, selection or approval.
-        if std::mem::replace(&mut speech.answered, true) {
+        if std::mem::replace(&mut self.speech.answered, true) {
             return Handoff::Ignore;
         }
-        let message = speech.receipt.take().and_then(|cue| cue.speak())
-            .unwrap_or_else(|| "No new project action. If you meant to change the request, please say the change again.".to_owned());
-        Handoff::Acknowledge(jobs::append(&job.id, &message))
+        Handoff::Acknowledge(jobs::append(&job.id, REPEATED))
     }
 }
 
@@ -568,27 +580,10 @@ async fn call(
     states: &Sender<State>,
     state: &mut State,
     ui: Sender<Approval>,
-    sources: Sender<crate::project_call::Sources>,
+    links: Sender<Vec<Link>>,
 ) -> Result<Option<Action>> {
-    // A malformed project list must not fall through to general voice tools.
-    let projects = if state.project {
-        Some((
-            crate::project::Projects::from_env()
-                .context("Check COMPANION_PROJECTS")?
-                .context("Check COMPANION_PROJECTS")?,
-            crate::project_call::Viewer::configured().context("Check project access")?,
-        ))
-    } else {
-        None
-    };
-    let vocabulary = projects.as_ref().map(|(access, _)| {
-        access
-            .list()
-            .into_iter()
-            .map(|choice| choice.name)
-            .collect()
-    });
-    let connecting = time::timeout(Duration::from_secs(25), Call::open(vocabulary));
+    let settings = Settings::load()?;
+    let connecting = time::timeout(Duration::from_secs(25), Call::open(&settings));
     tokio::pin!(connecting);
     let call = loop {
         tokio::select! {
@@ -600,7 +595,7 @@ async fn call(
                     state.apply(a);
                     states.send(*state).await?;
                 }
-                Some(Action::Start | Action::StartProject | Action::Interrupt | Action::Resume | Action::Reset) => continue,
+                Some(Action::Start | Action::Interrupt | Action::Resume | Action::Reset) => continue,
             },
             result = &mut connecting => break result.context("Setup timed out")??,
         }
@@ -608,22 +603,10 @@ async fn call(
     call.controls(state.controls)?;
     state.phase = Phase::Listening;
     states.send(*state).await?;
-    let mut delegations = Delegations::new(state.project);
+    let mut delegations = Delegations::default();
     let (submit, inbox) = async_channel::unbounded();
     let (replies, results) = async_channel::unbounded();
-    let (project_replies, project_results) = async_channel::unbounded();
-    let project_call = state.project;
-    let worker = async move {
-        match projects {
-            Some((access, viewer)) => {
-                crate::project_call::run(access, viewer, inbox, project_replies, ui, sources).await
-            }
-            None => {
-                jobs::run(inbox, replies, ui).await;
-                Ok(())
-            }
-        }
-    };
+    let worker = jobs::run(settings.clone(), inbox, replies, ui, links);
     tokio::pin!(worker);
     let mut current = None;
     let mut quiet = Instant::now();
@@ -650,7 +633,7 @@ async fn call(
                     states.send(*state).await?;
                     continue;
                 }
-                Some(Action::Start | Action::StartProject) => continue,
+                Some(Action::Start) => continue,
                 other => return Ok(other),
             },
             event = call.events.recv() => match event? {
@@ -682,18 +665,15 @@ async fn call(
                     _ => (),
                 }
             },
-            reply = async {
-                if project_call { project_results.recv().await }
-                else { results.recv().await.map(|(id,text)| (id,text,None)) }
-            } => {
-                let (id,text,receipt) = reply?;
+            reply = results.recv() => {
+                let (id,text) = reply?;
                 if current.as_ref()==Some(&id) && !state.interrupted() {
                     call.channel.send(&serde_json::to_vec(&jobs::append(&id,&text))?,false)
                         .context("Voice disconnected")?;
-                    delegations.replied(receipt);
+                    delegations.replied();
                 }
             }
-            result = &mut worker => { result?; bail!("Worker closed") },
+            () = &mut worker => bail!("Worker closed"),
             _ = time::sleep_until(quiet), if matches!(state.phase, Phase::Speaking | Phase::Hearing) => {
                 state.phase = Phase::Listening;
             }
@@ -767,7 +747,8 @@ mod tests {
 
     #[test]
     fn an_unpaired_delegation_gets_a_reply_and_cannot_take_the_next_request() {
-        let mut jobs = Delegations::new(true);
+        let mut jobs = Delegations::default();
+        dispatch(&mut jobs, "opening");
         let reply = acknowledgement(&mut jobs, "early");
         assert!(
             reply["content"][0]["text"]
@@ -795,11 +776,11 @@ mod tests {
     #[test]
     fn speech_while_waiting_does_not_start_another_job_after_the_reply() {
         for phrase in ["yes", "Check the radio.", "Which inbox?", "No, Blue Ferry"] {
-            let mut jobs = Delegations::new(true);
+            let mut jobs = Delegations::default();
             jobs.transcript(&speech(10, "Blue Ferry"), true);
             dispatch(&mut jobs, "first");
             jobs.transcript(&speech(20, phrase), true);
-            jobs.replied(None);
+            jobs.replied();
             acknowledgement(&mut jobs, "after-result");
             jobs.transcript(&speech(20, phrase), true);
             assert!(matches!(jobs.route(&delegation("repeat")), Handoff::Ignore));
@@ -809,34 +790,11 @@ mod tests {
     }
 
     #[test]
-    fn an_extra_id_may_speak_a_visible_receipt_only_once() {
-        let mut jobs = Delegations::new(true);
-        for closed in [false, true] {
-            jobs.transcript(&speech(if closed { 20 } else { 10 }, "send"), true);
-            dispatch(&mut jobs, if closed { "request2" } else { "request1" });
-            let (cue, _card, view) = crate::project_call::test_receipt();
-            jobs.replied(Some(cue));
-            if closed {
-                view.opened.close();
-            }
-            let answer = acknowledgement(&mut jobs, if closed { "closed" } else { "extra" });
-            let text = answer["content"][0]["text"].as_str().unwrap();
-            assert_eq!(text.contains("Accepted"), !closed);
-            assert!(!text.contains(&view.name));
-            assert!(matches!(
-                jobs.route(&delegation(if closed { "loop2" } else { "loop1" })),
-                Handoff::Ignore
-            ));
-            assert!(!view.open.is_closed());
-        }
-    }
-
-    #[test]
-    fn returned_speech_and_late_or_muted_input_cannot_restart_a_project_request() {
-        let mut jobs = Delegations::new(true);
+    fn returned_speech_and_late_or_muted_input_cannot_restart_a_request() {
+        let mut jobs = Delegations::default();
         jobs.transcript(&speech(190, "Ferry"), true);
         dispatch(&mut jobs, "first");
-        jobs.replied(None);
+        jobs.replied();
         jobs.transcript(
             &json!({"type":"output_transcript.added","start_ms":290,"item":{"text":"Accepted"}}),
             true,
@@ -860,17 +818,6 @@ mod tests {
         ));
         jobs.transcript(&speech(420, "確認"), true);
         dispatch(&mut jobs, "other");
-        acknowledgement(&mut Delegations::new(true), "reset");
-    }
-
-    #[test]
-    fn ordinary_voice_keeps_id_based_dispatch() {
-        let mut jobs = Delegations::new(false);
-        dispatch(&mut jobs, "one");
-        jobs.pause();
-        jobs.replied(None);
-        dispatch(&mut jobs, "two");
-        assert!(matches!(jobs.route(&delegation("one")), Handoff::Ignore));
     }
 
     #[test]
@@ -968,6 +915,3 @@ mod tests {
         assert_eq!(state.phase, Phase::Connecting);
     }
 }
-
-#[cfg(test)]
-pub(crate) mod synthetic;

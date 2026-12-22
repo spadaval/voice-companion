@@ -7,7 +7,7 @@ import sys
 import time
 
 # Coordinates relative to the 410px pill on the test display.
-START, QUIT = 300, 381
+START, QUIT = 258, 381
 MIC, SPEAKER, INTERRUPT, RESET, END = 213, 255, 297, 339, 381
 
 

@@ -1,5 +1,5 @@
-// Defense in depth for ordinary text going to a model. This cannot recognize
-// all sensitive information. Images still require a separate user decision.
+// Keeps passwords and keys out of text going to a model. It cannot recognize
+// every one. Names, addresses and the like are what the user asks LoRA about.
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -8,8 +8,6 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:bearer\s+|(?:password|access[_-]?token|api[_-]?key|authorization)\s*[:=]\s*)[^\r\n]+",
         r"|\b(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{15,}",
-        r"|[\w.+-]+@[\w.-]+\.[a-z]{2,}",
-        r"|/(?:Users|home)/[^/\s]+",
         r"|https?://[^\s/?#]+[^\s?#]*[?#]\S+",
         r"|(?s:-----BEGIN [^-]*PRIVATE KEY-----.*)",
     )).expect("sensitive text pattern")

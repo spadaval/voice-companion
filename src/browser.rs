@@ -1,4 +1,4 @@
-// CDP has no per-tab permission check. Require an explicit port, use only
+// CDP has no per-tab permission check. Require an explicit opt-in, use only
 // loopback, bypass proxies and never follow a discovery URL or redirect.
 use crate::jobs::{Approval, confirm, field, spec};
 use anyhow::{Context, Result, bail, ensure};
@@ -104,6 +104,7 @@ struct Document {
 
 #[derive(Default)]
 pub struct Browser {
+    port: u16,
     listed: Vec<(String, Url)>,
     target: Option<(String, Document)>,
     controls: Vec<(i64, String)>,
@@ -115,6 +116,12 @@ const ELEMENTS: &str = r#"Array.from(document.querySelectorAll('button, a[href],
 const LABEL: &str = r#"(e => [e.tagName,e.type,(e.innerText || (['submit','button'].includes(e.type) && e.value) || e.ariaLabel || e.placeholder || e.title || '').trim().slice(0,100),e.href || ''])"#;
 
 impl Browser {
+    pub fn new(port: u16) -> Self {
+        Self {
+            port,
+            ..Self::default()
+        }
+    }
     pub fn selected(&self) -> Option<&str> {
         self.target.as_ref().map(|t| t.0.as_str())
     }
@@ -164,7 +171,7 @@ impl Browser {
         args: &Value,
         ui: &Sender<Approval>,
     ) -> Result<Value> {
-        let port = std::env::var("COMPANION_CDP_PORT")?.parse::<u16>()?;
+        let port = self.port;
         if name == "browser_tabs" {
             let tabs: Vec<Value> = reqwest::Client::builder()
                 .no_proxy()

@@ -27,7 +27,10 @@ espeak-ng -v en-us -s 155 -w "$tmp/in.wav" 'Remember the secret word is pineappl
 espeak-ng -v en-us -s 155 -w "$tmp/ask.wav" 'What was my secret word? Just say the word.'
 # Fail closed if the audio library falls back to a physical device.
 export ALSA_CONFIG_PATH=/dev/null
-export COMPANION_MIC='default: Remapped Monitor of Null Output'
-export COMPANION_SPEAKER='default: Null Output'
+export XDG_CONFIG_HOME="$tmp/config"
+mkdir -p "$XDG_CONFIG_HOME/LoRA"
+cat > "$XDG_CONFIG_HOME/LoRA/settings.json" <<'JSON'
+{"microphone": "default: Remapped Monitor of Null Output", "speaker": "default: Null Output"}
+JSON
 unset WAYLAND_DISPLAY
 xvfb-run -a -s '-screen 0 1024x640x24' python3 "$(dirname "$0")/controls.py" "$binary" "$tmp/in.wav" "$tmp/ask.wav"

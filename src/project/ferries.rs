@@ -1,6 +1,6 @@
-//! Test-only public records. The same bytes and commits are served by a
-//! disposable local Desk in the reader exercise. No outbound source fetches.
+//! Test-only public records. Nothing here contacts GitHub.
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Answers like GitHub for the fictional repositories, until `offline` is set.
@@ -48,12 +48,14 @@ impl Transport for Ferries {
                     })
                 }
                 ("raw.githubusercontent.com", ["example", key, sha, rest @ ..])
-                    if self.records[*key]["commit"] == *sha =>
+                    if *sha == "HEAD" || self.records[*key]["commit"] == *sha =>
                 {
                     self.records[*key]["files"][rest.join("/")]
                         .as_str()
                         .map(String::from)
                 }
+                // GitHub hides a private repository.
+                (_, ["example", "Private-Ferry", ..]) => None,
                 _ => panic!("Unexpected fictional request: {url}"),
             })
         })
@@ -64,16 +66,23 @@ pub(crate) fn records() -> Value {
     serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap()
 }
 
-pub(crate) fn fixture() -> (Arc<AtomicBool>, Projects) {
-    with_records(records())
+pub(crate) fn repository(name: &str) -> Value {
+    json!({"title":"Any title","repositoryIdentity":{"provider":"github","owner":"example","name":name}})
 }
 
-pub(crate) fn with_records(records: Value) -> (Arc<AtomicBool>, Projects) {
+pub(crate) async fn with_records(records: Value) -> (Arc<AtomicBool>, Projects) {
     let offline = Arc::new(AtomicBool::new(false));
     let transport = Ferries {
         records,
         offline: offline.clone(),
     };
-    let projects = Projects::new("example/Red-Ferry, example/Blue-Ferry", Box::new(transport));
+    let listed = [
+        json!({"title":"Notes","repositoryIdentity":null}),
+        repository("Red-Ferry"),
+        repository("Private-Ferry"),
+        repository("Blue-Ferry"),
+        repository("blue-ferry"),
+    ];
+    let projects = Projects::new(&listed, Box::new(transport)).await;
     (offline, projects.unwrap())
 }

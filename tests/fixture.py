@@ -107,16 +107,18 @@ def run(tmp):
             time.sleep(0.05)
         wrapper = tmp / "codex-fixture"
         config = {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]}
-        cli = os.environ.get("COMPANION_CODEX") or shutil.which("codex")
+        cli = shutil.which("codex")
         if not cli:
-            raise RuntimeError("Set COMPANION_CODEX to the Codex executable")
+            raise RuntimeError("Put the Codex CLI on PATH")
         args = [cli]
         for key, value in config.items():
             args.extend(["-c", f"mcp_servers.companion_test_fixture.{key}={json.dumps(value)}"])
         wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(args) + ' "$@"\n')
         wrapper.chmod(0o700)
-        env = dict(os.environ, COMPANION_CDP_PORT=port, COMPANION_T3="1",
-                   COMPANION_CODEX=str(wrapper), FIXTURE_URL=base)
+        settings = tmp / "LoRA" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps(dict(browser=True, browser_port=int(port), codex=str(wrapper))))
+        env = dict(os.environ, XDG_CONFIG_HOME=str(tmp), FIXTURE_URL=base)
         subprocess.run(sys.argv[1:], check=True, env=env)
     finally:
         proc.terminate()
