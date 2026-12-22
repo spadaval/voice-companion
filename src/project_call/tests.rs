@@ -4,7 +4,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 const BLUE_SHA: &str = "ac31230d7847f7377538a04eec8e0c741b0fd17f";
@@ -80,7 +80,7 @@ fn viewer_requires_an_explicit_canonical_origin_and_one_machine() {
 
 #[test]
 fn a_correction_cannot_authorize_a_different_or_disguised_send() {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choices = access.list();
     let red = &choices[0].handle;
     let blue = &choices[1].handle;
@@ -120,7 +120,7 @@ fn a_correction_cannot_authorize_a_different_or_disguised_send() {
 
 #[test]
 fn the_selector_can_only_propose_a_follow_up_for_the_open_card() {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choices = access.list();
     let blue = &choices[1].handle;
     for (selected, connected, expected) in [
@@ -173,7 +173,7 @@ fn the_selector_can_only_propose_a_follow_up_for_the_open_card() {
 
 #[test]
 fn only_a_single_known_intent_can_leave_the_selector() {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choices = access.list();
     let handle = &choices[1].handle;
     let select = |s: &str| choose(s, &choices, Some(handle), true);
@@ -268,35 +268,21 @@ fn verify_reply(text: &str, name: &str) -> Result<()> {
     let reply: Value = serde_json::from_str(text).context("Missing structured answer")?;
     ensure!(
         reply["project"] == name
-            && field(&reply, "mission_status")?.starts_with("closed mission; completed result")
-            && reply["omitted"] == json!([]),
+            && field(&reply, "mission_status")?.starts_with("closed mission; completed result"),
         "Incomplete project update"
     );
-    for forbidden in [
-        "CANARY_",
-        "atelier://",
-        "https://",
-        ".md",
-        "source_handle",
-        BLUE_SHA,
-    ] {
+    for forbidden in ["CANARY_", "atelier://", "https://", ".md", BLUE_SHA] {
         ensure!(
             !text.contains(forbidden),
             "Private locator in a spoken answer"
         );
     }
     let parts = reply["passages"].as_array().context("No evidence")?;
-    ensure!(parts.len() == 4, "Expected four sources");
+    ensure!(parts.len() == 2, "Expected two sources");
     let (wanted, other) = if name == "Blue Ferry" {
-        (
-            ["pier rehearsal", "east pier", "six docking", "radio"],
-            "Red Ferry",
-        )
+        (["pier rehearsal", "safe rehearsal"], "Red Ferry")
     } else {
-        (
-            ["indoor drill", "west boathouse", "three harness", "clips"],
-            "Blue Ferry",
-        )
+        (["indoor drill", "safe rehearsal"], "Blue Ferry")
     };
     ensure!(!text.contains(other), "Old target");
     for (part, expected) in parts.iter().zip(wanted) {
@@ -317,9 +303,9 @@ fn verify_url(raw: &str) -> Result<()> {
         url.as_str().starts_with("https://ferry.invalid/desk?")
             && pairs.len() == 5
             && pairs["view"] == "citation"
-            && pairs["address"] == "atelier://blue/docs/checks.md"
+            && pairs["address"] == "atelier://blue/.atelier/missions/blue-ab12/mission.md"
             && pairs["machine"] == MACHINE
-            && pairs["line"] == "3"
+            && pairs["line"] == "21"
             && pairs["commit"] == BLUE_SHA,
         "Wrong evidence selection"
     );
@@ -327,8 +313,8 @@ fn verify_url(raw: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<()> {
-    let (dir, access) = fixture();
+async fn a_project_that_cannot_be_rechecked_after_approval_is_not_sent() -> Result<()> {
+    let (offline, access) = fixture();
     let (ui, prompts) = async_channel::unbounded();
     let sent = Dispatches::default();
     let mut t3 = bridge(&sent);
@@ -348,12 +334,12 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
         let (_, answer) = state.unwrap().into_selection().unwrap();
         let card = Card::present(Panel::Sources(choice.clone(), answer.clone()), &sources)?;
         let row = cards.recv().await?;
-        assert_eq!(row.entries.len(), 4);
-        assert!(card.open(&access, 4, &viewer()).await.is_err());
+        assert_eq!(row.entries.len(), 2);
+        assert!(card.open(&access, 2, &viewer()).is_err());
         if choice.name == "Red Ferry" {
             continue;
         }
-        verify_url(&card.open(&access, 2, &viewer()).await?)?;
+        verify_url(&card.open(&access, 0, &viewer())?)?;
         let (denied, _) = tokio::join!(
             resolve(
                 &access,
@@ -387,13 +373,14 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
             ),
             async {
                 let prompt = prompts.recv().await.unwrap();
-                fs::remove_file(dir.path().join("grants.json")).unwrap();
+                offline.store(true, Ordering::SeqCst);
                 prompt.answer.send(true).await.unwrap();
             }
         );
         assert_eq!(result.0, NOT_SENT);
         assert!(result.1.is_none());
-        assert!(card.open(&access, 2, &viewer()).await.is_err());
+        // The citation is pinned to the commit that was read, so it still opens.
+        verify_url(&card.open(&access, 0, &viewer())?)?;
     }
     assert!(sent.lock().unwrap().is_empty());
     Ok(())
@@ -401,7 +388,7 @@ async fn only_current_grants_can_open_citations_or_approve_one_send() -> Result<
 
 #[tokio::test]
 async fn closing_the_source_card_is_not_a_call_failure() -> Result<()> {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choice = access.list().remove(0);
     let answer = access.answer(&choice.handle).await?;
     let (output, rows) = async_channel::bounded(1);
@@ -458,7 +445,7 @@ async fn a_spoken_receipt_requires_the_same_open_card() -> Result<()> {
 
 #[tokio::test]
 async fn a_missing_inbox_or_an_old_status_does_not_create_a_send_selection() -> Result<()> {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choices = access.list();
     let (ui, prompts) = async_channel::bounded(1);
     let intent = choose(
@@ -547,8 +534,11 @@ fn receipt_labels_cannot_copy_server_text_or_overclaim_delivery() {
 }
 
 #[tokio::test]
-async fn omitted_passages_do_not_select_a_project_for_later_writes() -> Result<()> {
-    let (_dir, access) = crate::project::ferries::without_excerpts();
+async fn a_mission_with_nothing_to_read_does_not_select_a_project_for_later_writes() -> Result<()> {
+    let mut records = crate::project::ferries::records();
+    let file = &mut records["blue"]["files"][".atelier/missions/blue-ab12/mission.md"];
+    *file = json!(file.as_str().unwrap().replace("## ", "### "));
+    let (_offline, access) = crate::project::ferries::with_records(records);
     let (ui, prompts) = async_channel::unbounded();
     let sent = Dispatches::default();
     let (text, card) = resolve(
@@ -562,14 +552,13 @@ async fn omitted_passages_do_not_select_a_project_for_later_writes() -> Result<(
     .await;
     let reply: Value = serde_json::from_str(&text)?;
     assert_eq!(reply["passages"], json!([]));
-    assert_eq!(reply["omitted"].as_array().unwrap().len(), 4);
     assert!(card.is_none() && prompts.is_empty() && sent.lock().unwrap().is_empty());
     Ok(())
 }
 
 #[tokio::test]
 async fn missing_approval_and_failed_preflight_confirm_that_nothing_was_sent() -> Result<()> {
-    let (dir, access) = fixture();
+    let (offline, access) = fixture();
     let choice = access.list().remove(1);
     let answer = access.answer(&choice.handle).await?;
     let sent = Dispatches::default();
@@ -591,7 +580,7 @@ async fn missing_approval_and_failed_preflight_confirm_that_nothing_was_sent() -
     let late = prompts.try_recv()?;
     assert!(late.answer.try_send(true).is_err());
 
-    fs::remove_file(dir.path().join("grants.json"))?;
+    offline.store(true, Ordering::SeqCst);
     let (speech, panel) = resolve(
         &access,
         &mut t3,
@@ -609,7 +598,7 @@ async fn missing_approval_and_failed_preflight_confirm_that_nothing_was_sent() -
 #[tokio::test]
 async fn native_receipts_replace_sources_without_selecting_another_send_or_changing_speech()
 -> Result<()> {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choice = access.list().remove(1);
     let answer = access.answer(&choice.handle).await?;
     let (ui, prompts) = async_channel::unbounded();
@@ -655,7 +644,7 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
     assert_eq!(accepted.name, "Blue Ferry");
     assert_eq!(accepted.receipt, Some(Receipt::AcceptedQueued));
     assert!(accepted.entries.is_empty());
-    assert!(receipt.open(&access, 0, &viewer()).await.is_err());
+    assert!(receipt.open(&access, 0, &viewer()).is_err());
     // Even before an old queued UI event is consumed, it loses its lifetime.
     let selected = receipt.into_selection();
     assert!(selected.is_none() && accepted.open.is_closed() && accepted.opened.is_closed());
@@ -703,7 +692,7 @@ async fn native_receipts_replace_sources_without_selecting_another_send_or_chang
 
 #[tokio::test]
 async fn a_lost_send_reply_shows_only_an_unconfirmed_receipt_and_is_never_retried() -> Result<()> {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let choice = access.list().remove(1);
     let answer = access.answer(&choice.handle).await?;
     let calls = Arc::new(Mutex::new(0));
@@ -806,7 +795,7 @@ fn fixture_receipt_cannot_contain_arbitrary_content() {
 // Feed only generated test phrases. The project records and inbox are memory-only
 // fixtures. The test never constructs a production T3 client or enables devices.
 async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
-    let (_dir, access) = fixture();
+    let (_offline, access) = fixture();
     let sent = Dispatches::default();
     let t3 = bridge(&sent);
     let viewer = viewer();
@@ -877,13 +866,13 @@ async fn exercise(pcm: Vec<Vec<i16>>) -> Result<Value> {
                 let name = if step == 0 { "Red Ferry" } else { "Blue Ferry" };
                 verify_reply(&text, name)?;
                 let card = cards.try_recv()?;
-                ensure!(card.name == name && card.entries.len() == 4, "Wrong card");
+                ensure!(card.name == name && card.entries.len() == 2, "Wrong card");
                 if step == 1 {
                     let index = card
                         .entries
                         .iter()
-                        .position(|entry| entry.kind == "evidence")
-                        .context("Missing evidence")?;
+                        .position(|entry| entry.kind == "result")
+                        .context("Missing result")?;
                     card.open.send(index).await?;
                     let url = card
                         .opened

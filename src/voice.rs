@@ -570,14 +570,12 @@ async fn call(
     ui: Sender<Approval>,
     sources: Sender<crate::project_call::Sources>,
 ) -> Result<Option<Action>> {
-    // A malformed grant must not fall through to general voice tools.
+    // A malformed project list must not fall through to general voice tools.
     let projects = if state.project {
         Some((
             crate::project::Projects::from_env()
-                .ok()
-                .flatten()
-                .filter(|projects| !projects.list().is_empty())
-                .context("Check project access")?,
+                .context("Check COMPANION_PROJECTS")?
+                .context("COMPANION_PROJECTS is not set")?,
             crate::project_call::Viewer::configured().context("Check project access")?,
         ))
     } else {

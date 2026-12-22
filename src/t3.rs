@@ -93,11 +93,11 @@ impl T3 {
         let params = json!({"threadId":inbox,"mode":"queue","message":outgoing,
             "clientRequestId":format!("lora-{}", uuid::Uuid::new_v4())});
         confirm(ui, details).await.map_err(|_| NotApproved)?;
-        // Recheck the native grant and revision after approval, with no other
+        // Recheck the project revision after approval, with no other
         // await before dispatch. Lost replies never cause a resubmission.
         validate
             .await
-            .map_err(|_| anyhow::anyhow!("Project authorization or revision changed"))?;
+            .map_err(|_| anyhow::anyhow!("Project revision changed"))?;
         let receipt = self
             .call_tracking_dispatch("t3_thread_send", params, dispatched)
             .await
@@ -1104,10 +1104,7 @@ mod inbox_tests {
                     .unwrap();
             }
         );
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Project authorization or revision changed"
-        );
+        assert_eq!(result.unwrap_err().to_string(), "Project revision changed");
         assert_eq!(checked.load(Ordering::SeqCst), 1);
         // Losing the call during asynchronous grant revalidation cannot send.
         let (entered, waiting) = async_channel::bounded(1);

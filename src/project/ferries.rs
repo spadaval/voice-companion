@@ -1,105 +1,79 @@
 //! Test-only public records. The same bytes and commits are served by a
 //! disposable local Desk in the reader exercise. No outbound source fetches.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-struct Ferries(Value);
+/// Answers like GitHub for the fictional repositories, until `offline` is set.
+struct Ferries {
+    records: Value,
+    offline: Arc<AtomicBool>,
+}
 
 impl Transport for Ferries {
-    fn get(&self, url: Url, limit: usize) -> BoxFuture<'_, Result<Reply>> {
+    fn get(&self, url: Url, _: &'static str) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
-            let segments: Vec<_> = url.path_segments().unwrap().collect();
-            let body = match (url.host_str(), segments.as_slice()) {
-                (Some("api.github.com"), ["repos", "example", key, "git","ref","heads", "main"]) => {
-                    json!({"ref":"refs/heads/main","object":{"type":"commit","sha":self.0[*key]["commit"]}}).to_string()
+            ensure!(!self.offline.load(Ordering::SeqCst), "Offline");
+            let path = url
+                .path()
+                .replace("Red-Ferry", "red")
+                .replace("Blue-Ferry", "blue");
+            let segments: Vec<_> = path[1..].split('/').collect();
+            Ok(match (url.host_str().unwrap(), segments.as_slice()) {
+                ("api.github.com", ["repos", "example", key, "commits", "HEAD"]) => {
+                    self.records[*key]["commit"].as_str().map(String::from)
                 }
-                (Some("raw.githubusercontent.com"), ["example", key, sha, rest @ ..])
-                    if self.0[*key]["commit"] == *sha =>
-                {
-                    self.0[*key]["files"][rest.join("/")]
-                        .as_str()
+                (
+                    "api.github.com",
+                    ["repos", "example", key, "contents", ".atelier", "missions"],
+                ) => {
+                    let commit = self.records[*key]["commit"].as_str().unwrap();
+                    assert_eq!(url.query(), Some(&*format!("ref={commit}")));
+                    let mut names: Vec<_> = self.records[*key]["files"]
+                        .as_object()
                         .unwrap()
-                        .to_owned()
+                        .keys()
+                        .filter_map(|path| {
+                            path.strip_prefix(".atelier/missions/")?.split('/').next()
+                        })
+                        .collect();
+                    names.dedup();
+                    (!names.is_empty()).then(|| {
+                        json!(
+                            names
+                                .iter()
+                                .map(|n| json!({"name":n,"type":"dir"}))
+                                .collect::<Vec<_>>()
+                        )
+                        .to_string()
+                    })
                 }
-                _ => panic!("Unexpected fictional request"),
-            };
-            assert!(body.len() <= limit);
-            Ok(Reply {
-                status: 200,
-                body: body.into_bytes(),
+                ("raw.githubusercontent.com", ["example", key, sha, rest @ ..])
+                    if self.records[*key]["commit"] == *sha =>
+                {
+                    self.records[*key]["files"][rest.join("/")]
+                        .as_str()
+                        .map(String::from)
+                }
+                _ => panic!("Unexpected fictional request: {url}"),
             })
         })
     }
 }
 
-pub(crate) fn fixture() -> (tempfile::TempDir, Projects) {
-    let records: Value = serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap();
-    with_records(records)
+pub(crate) fn records() -> Value {
+    serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap()
 }
 
-pub(crate) fn without_excerpts() -> (tempfile::TempDir, Projects) {
-    let mut records: Value =
-        serde_json::from_str(include_str!("../../tests/ferries.json")).unwrap();
-    let files = &mut records["blue"]["files"];
-    for (path, headings) in [
-        (".atelier/missions/blue-ab12/mission.md", &["Result"][..]),
-        (
-            ".atelier/missions/blue-ab12/decisions.md",
-            &["Decision"][..],
-        ),
-        ("docs/checks.md", &["Verification", "Next"][..]),
-    ] {
-        let mut body = files[path].as_str().unwrap().to_owned();
-        for heading in headings {
-            let start = format!("## {heading}\n\n");
-            body = body.replace(&start, &format!("{start}See /omitted/ "));
-        }
-        files[path] = Value::String(body);
-    }
-    with_records(records)
+pub(crate) fn fixture() -> (Arc<AtomicBool>, Projects) {
+    with_records(records())
 }
 
-fn with_records(records: Value) -> (tempfile::TempDir, Projects) {
-    let mut grants = Vec::new();
-    for key in ["red", "blue"] {
-        let mission = format!(".atelier/missions/{key}-ab12/mission.md");
-        let decisions = mission.replace("/mission.md", "/decisions.md");
-        let select = |path: &str, heading: &str| {
-            json!({
-                "path":path,"heading":heading,"paragraph":1,"paragraphs":1
-            })
-        };
-        grants.push(json!({
-            "key":key, "name":records[key]["name"], "owner":"example", "repo":key, "branch":"main",
-            "mission":mission,
-            "standing":select(&mission,"## Result"),
-            "decision":select(&decisions,"## Decision"),
-            "evidence":select("docs/checks.md","## Verification"),
-            "next":select("docs/checks.md","## Next")
-        }));
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("grants.json");
-    fs::write(&path, json!({"version":1,"projects":grants}).to_string()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let origin = Origin {
-        path,
-        from_env: false,
-        #[cfg(windows)]
-        trusted_profile: root,
+pub(crate) fn with_records(records: Value) -> (Arc<AtomicBool>, Projects) {
+    let offline = Arc::new(AtomicBool::new(false));
+    let transport = Ferries {
+        records,
+        offline: offline.clone(),
     };
-    let snapshot = read_grant(&origin).unwrap();
-    let entries = parse_grant(&snapshot.bytes).unwrap();
-    let projects = Projects(Arc::new(Inner {
-        origin,
-        snapshot,
-        entries,
-        transport: Arc::new(Ferries(records)),
-        instance: uuid::Uuid::new_v4().to_string(),
-    }));
-    (dir, projects)
+    let projects = Projects::new("example/Red-Ferry, example/Blue-Ferry", Box::new(transport));
+    (offline, projects.unwrap())
 }

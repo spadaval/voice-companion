@@ -8,8 +8,8 @@ or personal notes. Optional connections let you inspect Chromium tabs,
 send approved work to T3 Code and leave a follow-up in the same assistant
 inbox you use elsewhere.
 
-Choose **Projects voice** to ask where an authorized public project stands
-and open its evidence alongside the call. This optional button appears after
+Choose **Projects voice** to ask where a public project stands and open its
+sources alongside the call. This optional button appears after
 [setting up project answers](docs/project-answers.md).
 
 **Upgrading Voice Companion?** Follow [Upgrade and roll back](#upgrade-and-roll-back)
@@ -159,16 +159,16 @@ Tool access is optional. Start the app from a terminal after choosing the servic
 
 ### Ask about a project
 
-[Authorize one public Atelier mission per project](docs/project-answers.md),
-quit any open copy and relaunch with `COMPANION_PROJECTS`. Choose
-**Projects voice**. Try “Where does Blue Ferry stand, and what is the
-evidence?” using the display name in your grant. Correct a mistaken target
-by naming the project again. The pill replaces its source card. Select
-**Evidence** to open the exact line. The default reader is GitHub. An
+Quit any open copy and relaunch with `COMPANION_PROJECTS` set to
+[the public repositories you want to ask about](docs/project-answers.md),
+such as `example/lights, example/night-boat`. Choose **Projects voice**. Try
+“Where does Night Boat stand?” Correct a mistaken target by naming the
+project again. The pill replaces its source card. Select **Result** or
+another source to open the exact line. The default reader is GitHub. An
 optional T3 reader checks your own sharing grants again when you open it.
 
 A project call has no browser tools or general thread search. It sends your
-speech, the authorized display names and selected public excerpts to OpenAI.
+speech, the project names and the current mission's main sections to OpenAI.
 It cannot inspect an uncommitted draft. An answer covers the named mission.
 Confirm a deployment from its supporting evidence.
 
@@ -188,8 +188,7 @@ unconfirmed, check the original inbox. The app never retries a send.
 Use **Dismiss** to hide the receipt. A repeated request without fresh
 speech can read back the visible status once. It leaves the card open and
 sends nothing. If the app misses a correction, deny any outstanding request
-and repeat the correction. A new request, reset, ended call or revoked
-project grant clears the card. Request a fresh project update before
+and repeat the correction. A new request, reset or ended call clears the card. Request a fresh project update before
 proposing another send. It still needs **Allow once**.
 
 ### Chromium
@@ -357,8 +356,9 @@ transcript. It grants no T3 access. Never replay it against a real inbox.
 For a separate offline reader exercise, create an empty directory and run
 `python3 tests/seed-ferries.py <empty-directory>` from this checkout. It
 creates two fictional Git repositories and checks that both heads match
-the voice fixture. In the Blue Ferry repository, the evidence is line 3
-of `docs/checks.md`. No real grant or server is configured by this command.
+the voice fixture. In the Blue Ferry repository, the result is line 21
+of `.atelier/missions/blue-ab12/mission.md`. No real server is configured by
+this command.
 
 ## Download or publish a build
 

@@ -174,16 +174,17 @@ impl Card {
             responses,
         })
     }
-    async fn open(&self, access: &Projects, index: usize, viewer: &Viewer) -> Result<String> {
+    fn open(&self, access: &Projects, index: usize, viewer: &Viewer) -> Result<String> {
         let Panel::Sources(_, answer) = &self.panel else {
             bail!("Receipts have no sources");
         };
-        let entries = answer.local_sources();
-        let entry = entries.get(index).context("Unknown source")?;
-        let public = access.open_source(answer, &entry.handle).await?;
         match viewer {
-            Viewer::GitHub => Ok(public),
-            Viewer::Atelier { origin, machine } => citation_url(origin, machine, entry),
+            Viewer::GitHub => access.source_url(answer, index),
+            Viewer::Atelier { origin, machine } => {
+                let entries = answer.local_sources();
+                let entry = entries.get(index).context("Unknown source")?;
+                citation_url(origin, machine, entry)
+            }
         }
     }
 }
@@ -535,31 +536,16 @@ async fn execute(
             None,
         )),
         Intent::Read(choice) => {
-            // answer() completes with a second branch and grant check. No
-            // intervening await or cached selection before delivering speech.
             let answer = access.answer(&choice.handle).await?;
             let mut speech = answer.speech_json();
             crate::privacy::filter(&mut speech);
-            // A locator is meaningful only to the pill, even if it is opaque.
-            for item in speech["passages"]
-                .as_array_mut()
-                .context("Invalid sources")?
-            {
-                item.as_object_mut()
-                    .context("Invalid passage")?
-                    .remove("source_handle");
-            }
             let panel =
                 (!answer.local_sources().is_empty()).then_some(Panel::Sources(choice, answer));
             Ok((speech.to_string(), panel))
         }
         Intent::Status(choice) => {
-            let address = access.authorized_mission(&choice.handle)?;
+            let address = access.mission_address(&choice.handle).await?;
             let status = t3.project_status(&address).await?;
-            ensure!(
-                address == access.authorized_mission(&choice.handle)?,
-                "Access changed"
-            );
             let outcome = Receipt::status(&status);
             let result = json!({"project":choice.name,"inbox":status,
                 "scope":"A recent inbox run for this mission. It cannot prove a real-world result. Unknown or multiple matches require checking the original inbox."});
@@ -578,7 +564,7 @@ async fn execute(
             access.recheck(&answer).await?;
             let receipt = t3
                 .queue_project(
-                    &answer.mission_address(),
+                    answer.mission_address(),
                     commit,
                     &message,
                     ui,
@@ -627,11 +613,7 @@ async fn serve(
                 }
                 Action::Open(i) => {
                     let active = card.as_ref().context("No source")?;
-                    let result = tokio::select! {
-                        biased;
-                        job=inbox.recv()=>{pending=Some(job?); continue},
-                        result=active.open(access,i,viewer)=>result,
-                    };
+                    let result = active.open(access, i, viewer);
                     let ok = result.is_ok();
                     let _ = active.responses.try_send(result.map_err(|_| ()));
                     if !ok {
@@ -645,7 +627,6 @@ async fn serve(
         // approval. It cannot open a citation from the previous selection.
         let prior = card.take().and_then(Card::into_selection);
         let choices = access.list();
-        ensure!(!choices.is_empty(), "Project access changed");
         let selected = prior.as_ref().map(|(c, _)| c.handle.as_str());
         let result = tokio::select! {
             biased;
@@ -660,7 +641,6 @@ async fn serve(
             },
             _ => (UNAVAILABLE.into(), None),
         };
-        ensure!(!access.list().is_empty(), "Project access changed");
         if let Some(panel) = new_card {
             card = Some(Card::present(panel, &sources)?);
         }
@@ -678,26 +658,12 @@ pub async fn run(
     ui: Sender<Approval>,
     sources: Sender<Sources>,
 ) -> Result<()> {
-    // Revoking the local grant ends the complete call, including the Live
-    // conversation that might otherwise retain already-spoken excerpts.
     let t3 = if env::var("COMPANION_T3").as_deref() == Ok("1") {
         T3::configured()
     } else {
         T3::default()
     };
-    let revocation = async {
-        loop {
-            if access.list().is_empty() {
-                break;
-            }
-            time::sleep(Duration::from_secs(2)).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _=revocation=>bail!("Project access changed"),
-        r=serve(t3,&access,&viewer,inbox,replies,ui,sources)=>r,
-    }
+    serve(t3, &access, &viewer, inbox, replies, ui, sources).await
 }
 
 #[cfg(test)]
