@@ -444,12 +444,7 @@ impl Interrupt {
                 let Some((cutoff, start)) = self.end_ms.zip(event["start_ms"].as_u64()) else {
                     return;
                 };
-                if state.phase == Phase::LocalStopOnly
-                    || start < cutoff
-                    || !event["item"]["text"]
-                        .as_str()
-                        .is_some_and(|s| s.chars().any(char::is_alphanumeric))
-                {
+                if state.phase == Phase::LocalStopOnly || start < cutoff || !has_word(event) {
                     return;
                 }
             }
@@ -459,6 +454,75 @@ impl Interrupt {
         } else if !state.interrupted() {
             state.phase = Phase::Speaking;
         }
+    }
+}
+
+// Live can issue another delegation with a fresh ID after we return a
+// project result. Sending that to the worker would cancel a pending review
+// or immediately replace its receipt. On the ordered channel, consume new
+// speech once. No transcript text is retained here.
+#[derive(Default)]
+struct ProjectSpeech {
+    latest_ms: Option<u64>,
+    fresh: bool,
+}
+
+impl ProjectSpeech {
+    fn observe(&mut self, event: &Value, listening: bool) {
+        let Some(start) = event["start_ms"].as_u64() else {
+            return;
+        };
+        if event["type"] != "input_transcript.added"
+            || !has_word(event)
+            || self.latest_ms.is_some_and(|latest| start <= latest)
+        {
+            return;
+        }
+        self.latest_ms = Some(start);
+        if listening {
+            self.fresh = true;
+        }
+    }
+}
+
+fn has_word(event: &Value) -> bool {
+    event["item"]["text"]
+        .as_str()
+        .is_some_and(|s| s.chars().any(char::is_alphanumeric))
+}
+
+#[derive(Default)]
+struct Delegations {
+    seen: HashSet<String>,
+    project: Option<ProjectSpeech>,
+}
+
+impl Delegations {
+    fn new(project: bool) -> Self {
+        Self {
+            project: project.then(ProjectSpeech::default),
+            ..Self::default()
+        }
+    }
+
+    fn transcript(&mut self, event: &Value, listening: bool) {
+        if let Some(speech) = self.project.as_mut() {
+            speech.observe(event, listening);
+        }
+    }
+
+    fn request(&mut self, event: &Value) -> Option<jobs::Request> {
+        // Remember even a suppressed ID. Replaying it after a correction
+        // must not take the correction's place.
+        let job = jobs::Request::parse(event, &mut self.seen)?;
+        if self
+            .project
+            .as_mut()
+            .is_some_and(|s| !std::mem::take(&mut s.fresh))
+        {
+            return None;
+        }
+        Some(job)
     }
 }
 
@@ -509,7 +573,7 @@ async fn call(
     call.controls(state.controls)?;
     state.phase = Phase::Listening;
     states.send(*state).await?;
-    let mut seen = HashSet::new();
+    let mut delegations = Delegations::new(state.project);
     let (submit, inbox) = async_channel::unbounded();
     let (replies, results) = async_channel::unbounded();
     let worker = async move {
@@ -557,13 +621,14 @@ async fn call(
                     "session.context.appended" => interrupt.acknowledged(state, &v),
                     "session.closed" => bail!("Live session closed"),
                     "delegation.created" => {
-                        if let Some(request) = jobs::Request::parse(&v,&mut seen) {
+                        if let Some(request) = delegations.request(&v) {
                             current = Some(request.id.clone());
                             submit.try_send(request).map_err(|_|anyhow::anyhow!("Worker closed"))?;
                         }
                     }
                     "input_transcript.added" | "output_transcript.added" => {
                         interrupt.transcript(state, &v);
+                        delegations.transcript(&v, state.controls.mic && state.phase == Phase::Hearing);
                         quiet = Instant::now() + Duration::from_millis(1100);
                     }
                     _ => (),
@@ -627,6 +692,61 @@ mod tests {
     }
     fn speech(start_ms: u64, text: &str) -> Value {
         json!({"type":"input_transcript.added","start_ms":start_ms, "item":{"text":text}})
+    }
+
+    fn delegation(id: &str) -> Value {
+        json!({"type":"delegation.created","item":{"id":id,"content":"Check the radio."}})
+    }
+
+    #[test]
+    fn a_project_reply_cannot_replace_its_own_receipt_or_selection() {
+        let mut jobs = Delegations::new(true);
+        assert!(jobs.request(&delegation("initial-silence")).is_none());
+        jobs.transcript(&speech(120, "Blue"), true);
+        jobs.transcript(&speech(190, "Ferry"), true);
+        assert_eq!(jobs.request(&delegation("first")).unwrap().id, "first");
+        // Two different Live IDs arrived without any intervening input.
+        assert!(jobs.request(&delegation("second")).is_none());
+        jobs.transcript(
+            &json!({"type":"output_transcript.added","start_ms":290,"item":{"text":"Accepted"}}),
+            true,
+        );
+        jobs.transcript(&speech(111, "old"), true);
+        jobs.transcript(&speech(190, "replayed"), true);
+        jobs.transcript(&speech(322, "."), true);
+        jobs.transcript(&speech(360, "muted"), false);
+        jobs.transcript(&speech(360, "muted"), true);
+        jobs.transcript(
+            &json!({"type":"input_transcript.added","item":{"text":"no clock"}}),
+            true,
+        );
+        assert!(jobs.request(&delegation("third")).is_none());
+
+        // Genuine new speech may repeat exactly the same words. Stale IDs
+        // and malformed events cannot consume the new request.
+        jobs.transcript(&speech(400, "Ferry"), true);
+        assert!(jobs.request(&delegation("second")).is_none());
+        assert!(jobs.request(&json!({"item":{"id":"missing"}})).is_none());
+        assert_eq!(
+            jobs.request(&delegation("correction")).unwrap().id,
+            "correction"
+        );
+        assert!(jobs.request(&delegation("extra")).is_none());
+        jobs.transcript(&speech(430, "確認"), true);
+        assert!(jobs.request(&delegation("other")).is_some());
+        assert!(
+            Delegations::new(true)
+                .request(&delegation("reset"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ordinary_voice_keeps_id_based_dispatch() {
+        let mut jobs = Delegations::new(false);
+        assert!(jobs.request(&delegation("one")).is_some());
+        assert!(jobs.request(&delegation("two")).is_some());
+        assert!(jobs.request(&delegation("one")).is_none());
     }
 
     #[test]

@@ -154,6 +154,14 @@ multiple answers or an invalid selection cannot start an action. Ask for
 the update again if the source card is missing. Check the displayed
 destination and outgoing message before choosing **Allow once**.
 
+The voice service can send a second request with a different ID immediately
+after receiving a result. Projects voice accepts one request after new
+speech. It checks for a word or number with a later audio timestamp on the
+ordered input stream. Punctuation and returned speech do not count. A
+duplicate cannot replace the current result or approval. The check stores
+no transcript. If the input event never arrives or has no timestamp, say the
+request again. A correction can repeat a name and still replace the target.
+
 ## Choose where to open sources
 
 Select a source on the pill to open the revision and line on GitHub. To open

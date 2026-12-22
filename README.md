@@ -185,8 +185,9 @@ follow-up shows its verified recent run state, such as **Recent run · completed
 Check the original evidence for the task's real-world result. If delivery or status is
 unconfirmed, check the original inbox. The app never retries a send.
 
-Use **Dismiss** to hide the receipt. A new request, reset, ended call or revoked
-project grant clears it too. Receipts last only for this call. Request a fresh
+Use **Dismiss** to hide the receipt. If the voice service requests more work
+without another spoken input, the pill keeps the receipt or source card open.
+A new request, reset, ended call or revoked project grant clears it too. Receipts last only for this call. Request a fresh
 project update before proposing another send. It still needs **Allow once**.
 
 ### Chromium
@@ -273,7 +274,7 @@ A call opens a separate, ephemeral Codex worker requesting `gpt-6.1-terra` with 
 
 Enabling a connection allows reads during a call without further prompts. Tab titles and origins, visible text, control labels, approved screenshots, project and thread names, recent messages and tool results may go to OpenAI. The app masks some common credential patterns in text, but it cannot reliably identify private data. Review what is open before you connect. Keep sensitive accounts, secrets and private conversations out of the connected profile and workspace. Content on a page or in a thread can try to influence the assistant. Review each action carefully, including any text it would send.
 
-**Interrupt** affects speech. It leaves approvals and work alone. Ask for the result if you stopped its announcement. Drag the pill up by its left edge if a prompt extends below the screen. A newer delegation supersedes the previous local turn or status watch and dismisses any unanswered prompt. Already dispatched work may continue. Reset, hangup and lost calls discard local context. Retry starts a fresh call. The app never automatically repeats an uncertain write. Ask for status before resending.
+**Interrupt** affects speech. It leaves approvals and work alone. Ask for the result if you stopped its announcement. Drag the pill up by its left edge if a prompt extends below the screen. A new request supersedes the previous local turn or status watch and dismisses any unanswered prompt. Projects voice requires new speech between requests. Already dispatched work may continue. Reset, hangup and lost calls discard local context. Retry starts a fresh call. The app never automatically repeats an uncertain write. Ask for status before resending.
 
 ## Build from source
 

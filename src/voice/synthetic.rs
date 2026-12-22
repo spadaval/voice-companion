@@ -15,7 +15,7 @@
 
 #![cfg(test)]
 
-use super::{Event, negotiate, peer};
+use super::{Delegations, Event, negotiate, peer};
 use crate::{codex::Server, jobs};
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Receiver;
@@ -142,8 +142,8 @@ pub(crate) struct SyntheticCall {
     heard: watch::Receiver<Heard>,
     audio: Option<JoinHandle<()>>,
     pending: VecDeque<jobs::Request>,
-    seen: HashSet<String>,
-    replied: HashSet<String>,
+    delegations: Delegations,
+    awaiting: HashSet<String>,
     expires: Instant,
     closed: bool,
     // Keep our private, never-acquired factory alive until the peer is closed.
@@ -210,8 +210,8 @@ impl SyntheticCall {
             heard,
             audio: Some(audio),
             pending: VecDeque::new(),
-            seen: HashSet::new(),
-            replied: HashSet::new(),
+            delegations: Delegations::new(true),
+            awaiting: HashSet::new(),
             expires: Instant::now() + LIFETIME,
             closed: false,
             _factory: factory,
@@ -283,7 +283,7 @@ impl SyntheticCall {
     pub(crate) fn reply(&mut self, request: &jobs::Request, text: &str) -> Result<()> {
         self.deadline(MAX_WAIT)?;
         ensure!(
-            self.seen.contains(&request.id) && !self.replied.contains(&request.id),
+            self.awaiting.contains(&request.id),
             "Unknown or already answered synthetic request"
         );
         ensure!(
@@ -296,7 +296,7 @@ impl SyntheticCall {
                 false,
             )
             .context("Synthetic reply failed")?;
-        self.replied.insert(request.id.clone());
+        self.awaiting.remove(&request.id);
         Ok(())
     }
 
@@ -384,12 +384,15 @@ impl SyntheticCall {
             Event::Closed => bail!("Synthetic call disconnected"),
             Event::Live(value) => match value["type"].as_str() {
                 Some("error" | "session.closed") => bail!("Synthetic live session failed"),
+                Some("input_transcript.added") => self.delegations.transcript(&value, true),
                 Some("delegation.created") => {
-                    if let Some(request) = jobs::Request::parse(&value, &mut self.seen) {
-                        ensure!(
-                            self.seen.len() <= MAX_REQUESTS,
-                            "Too many synthetic requests"
-                        );
+                    let job = self.delegations.request(&value);
+                    ensure!(
+                        self.delegations.seen.len() <= MAX_REQUESTS,
+                        "Too many synthetic requests"
+                    );
+                    if let Some(request) = job {
+                        self.awaiting.insert(request.id.clone());
                         self.pending.push_back(request);
                     }
                 }
